@@ -67,9 +67,10 @@ static void flag_all_local_sessions(struct bpf2socks_udp_state *state) {
 
 #define BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS 256U
 
-/* Per-pass memo, so sessions sharing a port cost one sock_diag query. */
+/* Share one confirmation per port and owner in this pass. */
 struct release_port_results {
     uint16_t ports[BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS];
+    uint32_t owners[BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS];
     int8_t open[BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS];
     size_t count;
 };
@@ -77,14 +78,16 @@ struct release_port_results {
 static int release_port_has_socket(
     struct release_port_results *results,
     struct bpf2socks_bridge_worker *worker,
-    uint16_t port) {
+    uint16_t port,
+    uint32_t owner_uid) {
     for (size_t i = 0U; i < results->count; ++i) {
-        if (results->ports[i] == port) return results->open[i];
+        if (results->ports[i] == port && results->owners[i] == owner_uid) return results->open[i];
     }
     ++worker->udp_stats.udp_release_confirm_queries;
-    int open = bpf2socks_udp_destroy_events_port_open(port);
+    int open = bpf2socks_udp_destroy_events_port_open(port, owner_uid);
     if (results->count < BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS) {
         results->ports[results->count] = port;
+        results->owners[results->count] = owner_uid;
         results->open[results->count] = (int8_t)open;
         ++results->count;
     }
@@ -107,14 +110,15 @@ static void release_flagged_sessions(
             session = next;
             continue;
         }
-        if (session->downlink_pending_count > 0U || session->downlink_waiting_budget) {
+        uint32_t owner_uid = worker->config->flow_metadata_token[0] ? session->owner_uid : UINT32_MAX;
+        if (owner_uid == UINT32_MAX && (session->downlink_pending_count > 0U || session->downlink_waiting_budget)) {
             /* Replies still drain to the old socket's port: decide once they are done. */
             session->release_retry_ms = now_ms + BPF2SOCKS_UDP_RELEASE_RETRY_MILLISECONDS;
             bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
             session = next;
             continue;
         }
-        int open = release_port_has_socket(&results, worker, port);
+        int open = release_port_has_socket(&results, worker, port, owner_uid);
         if (open == 0) {
             bpf2socks_udp_token_delete_closed_client(worker, session);
             bpf2socks_udp_session_drop(state, session);

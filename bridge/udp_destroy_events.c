@@ -71,7 +71,7 @@ size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lo
 }
 
 /* Dumps the family's UDP sockets bound to port; 1 if any, 0 if none, -1 on error. */
-static int query_family(int fd, uint8_t family, uint16_t port) {
+static int query_family(int fd, uint8_t family, uint16_t port, uint32_t owner_uid) {
     struct {
         struct nlmsghdr header;
         struct inet_diag_req_v2 request;
@@ -117,17 +117,21 @@ static int query_family(int fd, uint8_t family, uint16_t port) {
                 errno = error->error < 0 ? -error->error : EIO;
                 return -1;
             }
-            if (header->nlmsg_type == SOCK_DIAG_BY_FAMILY) found = 1;
+            if (header->nlmsg_type == SOCK_DIAG_BY_FAMILY &&
+                header->nlmsg_len >= NLMSG_LENGTH(sizeof(struct inet_diag_msg))) {
+                const struct inet_diag_msg *info = NLMSG_DATA(header);
+                if (owner_uid == UINT32_MAX || owner_uid == info->idiag_uid) found = 1;
+            }
         }
     }
 }
 
-int bpf2socks_udp_destroy_events_port_open(uint16_t port) {
+int bpf2socks_udp_destroy_events_port_open(uint16_t port, uint32_t owner_uid) {
     int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
     if (fd < 0) return -1;
     /* IPv4 clients may also live on dual-stack IPv6 sockets, so query both. */
-    int result = query_family(fd, AF_INET, port);
-    if (result == 0) result = query_family(fd, AF_INET6, port);
+    int result = query_family(fd, AF_INET, port, owner_uid);
+    if (result == 0) result = query_family(fd, AF_INET6, port, owner_uid);
     int saved = errno;
     close(fd);
     errno = saved;

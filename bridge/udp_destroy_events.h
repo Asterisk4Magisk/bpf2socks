@@ -35,9 +35,10 @@ size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lo
 
 /*
  * 1 when some IPv4 or IPv6 UDP socket in this namespace still has local port
- * `port`, 0 when none has, -1 with errno when the sock_diag query failed.
+ * `port` and the requested UID (UINT32_MAX accepts any owner), 0 when none
+ * has, -1 with errno when the sock_diag query failed.
  */
-int bpf2socks_udp_destroy_events_port_open(uint16_t port);
+int bpf2socks_udp_destroy_events_port_open(uint16_t port, uint32_t owner_uid);
 
 /* Checks that a closed UDP socket is reported; 0 on success, -1 with message. */
 int bpf2socks_udp_destroy_events_probe(char *message, size_t message_size);

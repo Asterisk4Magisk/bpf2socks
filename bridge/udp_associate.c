@@ -211,16 +211,13 @@ static bool udp_send_errno_is_transient(int error) {
 int bpf2socks_udp_relay_send_batch(
     struct bpf2socks_bridge_worker *worker,
     struct bpf2socks_udp_client_session *session,
-    const struct bpf2socks_udp_msg *messages,
+    struct bpf2socks_udp_msg *messages,
     unsigned int count) {
-    struct bpf2socks_udp_msg flow_messages[count];
     if (worker->config->flow_metadata_token[0]) {
-        memcpy(flow_messages, messages, sizeof(flow_messages));
         for (unsigned int i = 0; i < count; ++i) {
-            flow_messages[i].source = session->client_addr;
-            flow_messages[i].owner_uid = session->owner_uid;
+            messages[i].source = session->client_addr;
+            messages[i].owner_uid = session->owner_uid;
         }
-        messages = flow_messages;
     }
     unsigned int sent_total = 0U;
     unsigned int oversized = 0U;

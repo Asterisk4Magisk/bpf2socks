@@ -39,6 +39,34 @@
 
 /* UDP worker: event loop, client and relay datagram ingress, maintenance. */
 
+static bool resolve_client_packet(
+    struct bpf2socks_udp_state *state,
+    struct bpf2socks_bridge_worker *worker,
+    struct bpf2socks_udp_client_packet *packet,
+    uint64_t now_ms,
+    struct bpf2socks_udp_client_session **matched) {
+    struct bpf2socks_udp_client_session *session = bpf2socks_udp_session_find(state, packet, NULL);
+    enum bpf2socks_token_lookup_mode preference = session != NULL
+        ? session->token_lookup_mode
+        : BPF2SOCKS_TOKEN_LOOKUP_UNKNOWN;
+    if (bpf2socks_udp_token_lookup_original(state, worker, packet, preference, now_ms) == 0) {
+        // Two owners can reuse a source port. Each bridge relay carries one owner's replies.
+        if (worker->config->flow_metadata_token[0]) {
+            while (session != NULL && session->owner_uid != packet->owner_uid) {
+                session = bpf2socks_udp_session_find(state, packet, session);
+            }
+        }
+    } else {
+        // A connected token identifies its owner's binding even after map eviction.
+        while (session != NULL && bpf2socks_udp_token_recover_connected(worker, session, packet) < 0) {
+            session = bpf2socks_udp_session_find(state, packet, session);
+        }
+        if (session == NULL) return false;
+    }
+    *matched = session;
+    return true;
+}
+
 static void publish_udp_stats_if_due(
     struct bpf2socks_bridge_worker *worker,
     uint64_t now_ms,
@@ -76,15 +104,14 @@ static void flush_udp_outgoing(
     for (unsigned int i = 0U; i < count; ++i) {
         struct bpf2socks_udp_client_session *session = sessions[i];
         if (session == NULL) continue;
-        struct bpf2socks_udp_send_batch send_batch;
-        memset(&send_batch, 0, sizeof(send_batch));
-        send_batch.session = session;
+        struct bpf2socks_udp_msg batch[BPF2SOCKS_UDP_MAX_BATCH];
+        unsigned int batch_count = 0U;
         for (unsigned int j = i; j < count; ++j) {
             if (sessions[j] != session) continue;
-            send_batch.messages[send_batch.count++] = messages[j];
+            batch[batch_count++] = messages[j];
             sessions[j] = NULL;
         }
-        if (bpf2socks_udp_relay_send_batch(worker, session, send_batch.messages, send_batch.count) < 0) {
+        if (bpf2socks_udp_relay_send_batch(worker, session, batch, batch_count) < 0) {
             ++worker->udp_stats.udp_send_errors;
             BPF2SOCKS_LOG_THROTTLED("SOCKS5 UDP send failed: errno=%d", errno);
             bpf2socks_udp_session_drop(state, session);
@@ -158,15 +185,7 @@ static void handle_udp_client_packets(
 
         struct bpf2socks_udp_client_session *existing_session = NULL;
         int parse_result = bpf2socks_udp_token_parse_cmsgs(&vec[i].msg_hdr, worker->config, &packet);
-        if (parse_result == 0) {
-            existing_session = bpf2socks_udp_session_find(state, &packet.client_addr, packet.client_addr_len);
-        }
-        enum bpf2socks_token_lookup_mode preference = existing_session != NULL
-            ? existing_session->token_lookup_mode
-            : BPF2SOCKS_TOKEN_LOOKUP_UNKNOWN;
-        if (parse_result < 0 ||
-            (bpf2socks_udp_token_lookup_original(state, worker, &packet, preference, now_ms) < 0 &&
-             bpf2socks_udp_token_recover_connected(worker, existing_session, &packet) < 0)) {
+        if (parse_result < 0 || !resolve_client_packet(state, worker, &packet, now_ms, &existing_session)) {
             ++worker->udp_stats.udp_token_misses;
             BPF2SOCKS_LOG_THROTTLED("missing UDP original destination: errno=%d", errno);
             if (parse_result == 0) bpf2socks_udp_token_notify_unknown(state, worker->config, &packet, now_ms);
@@ -791,10 +810,14 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
             continue;
         }
         /* Earlier events may recycle a session or DNS channel referenced later. */
+        bool destroyed = false;
         for (int i = 0; i < ready; ++i) {
             struct bpf2socks_udp_fd_ref *ref = state.events[i].data.ptr;
             state.event_generations[i] = ref == NULL ? 0U : ref->generation;
+            if (ref == &state.destroy_events_ref) destroyed = true;
         }
+        /* Retire closed owners before delivering replies ready in the same batch. */
+        if (destroyed) bpf2socks_udp_release_handle_events(&state, worker, bpf2socks_now_ms());
         for (int i = 0; i < ready; ++i) {
             struct bpf2socks_udp_fd_ref *ref = state.events[i].data.ptr;
             if (ref == NULL || ref->generation != state.event_generations[i]) continue;
@@ -802,10 +825,6 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
             if (ref->kind == BPF2SOCKS_UDP_FD_BUDGET_WAKE) {
                 uint64_t wakeups = 0U;
                 (void)read(state.budget_wake_fd, &wakeups, sizeof(wakeups));
-                continue;
-            }
-            if (ref->kind == BPF2SOCKS_UDP_FD_DESTROY_EVENTS) {
-                bpf2socks_udp_release_handle_events(&state, worker, bpf2socks_now_ms());
                 continue;
             }
             if ((events & EPOLLIN) != 0 && ref->kind == BPF2SOCKS_UDP_FD_LISTENER4) {

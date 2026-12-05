@@ -471,14 +471,14 @@ static uint32_t session_bucket(const struct sockaddr_storage *addr, socklen_t ad
 
 struct bpf2socks_udp_client_session *bpf2socks_udp_session_find(
     struct bpf2socks_udp_state *state,
-    const struct sockaddr_storage *client_addr,
-    socklen_t client_addr_len) {
-    uint32_t bucket = session_bucket(client_addr, client_addr_len);
-    for (struct bpf2socks_udp_client_session *session = state->session_buckets[bucket];
-         session != NULL;
-         session = session->next) {
+    const struct bpf2socks_udp_client_packet *packet,
+    const struct bpf2socks_udp_client_session *previous) {
+    struct bpf2socks_udp_client_session *session = previous != NULL
+        ? previous->next
+        : state->session_buckets[session_bucket(&packet->client_addr, packet->client_addr_len)];
+    for (; session != NULL; session = session->next) {
         if (session->used &&
-            same_sockaddr(&session->client_addr, session->client_addr_len, client_addr, client_addr_len)) {
+            same_sockaddr(&session->client_addr, session->client_addr_len, &packet->client_addr, packet->client_addr_len)) {
             return session;
         }
     }

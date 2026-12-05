@@ -199,12 +199,6 @@ struct bpf2socks_udp_dns_channel {
     struct bpf2socks_udp_fd_ref relay_ref;
 };
 
-struct bpf2socks_udp_send_batch {
-    struct bpf2socks_udp_client_session *session;
-    struct bpf2socks_udp_msg messages[BPF2SOCKS_UDP_MAX_BATCH];
-    unsigned int count;
-};
-
 struct bpf2socks_udp_downlink_batch {
     int fd;
     bool use_pktinfo;
@@ -425,8 +419,8 @@ int bpf2socks_udp_session_queue_pending(
 void bpf2socks_udp_session_close(struct bpf2socks_udp_state *state, struct bpf2socks_udp_client_session *session);
 struct bpf2socks_udp_client_session *bpf2socks_udp_session_find(
     struct bpf2socks_udp_state *state,
-    const struct sockaddr_storage *client_addr,
-    socklen_t client_addr_len);
+    const struct bpf2socks_udp_client_packet *packet,
+    const struct bpf2socks_udp_client_session *previous);
 void bpf2socks_udp_session_drop(struct bpf2socks_udp_state *state, struct bpf2socks_udp_client_session *session);
 void bpf2socks_udp_session_control_event(
     struct bpf2socks_udp_state *state,
@@ -478,7 +472,7 @@ const struct sockaddr *bpf2socks_udp_relay_destination(
 int bpf2socks_udp_relay_send_batch(
     struct bpf2socks_bridge_worker *worker,
     struct bpf2socks_udp_client_session *session,
-    const struct bpf2socks_udp_msg *messages,
+    struct bpf2socks_udp_msg *messages,
     unsigned int count);
 uint16_t bpf2socks_udp_sockaddr_port(const struct sockaddr_storage *addr);
 bool bpf2socks_udp_relay_port_needs_claim(const struct bpf2socks_bridge_worker *worker, uint16_t relay_port);
