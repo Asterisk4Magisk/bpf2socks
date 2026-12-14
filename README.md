@@ -166,7 +166,7 @@ A present field must be well formed: numbers are unsigned decimals within their 
 | `policy.directCidrPathV4` | IPv4 CIDR file used when direct bypass is enabled. |
 | `policy.directCidrPathV6` | IPv6 CIDR file used when direct bypass and IPv6 are enabled. |
 | `hotspotInterfaces` | Hotspot interface selectors, up to 64 entries, in the same form as `ignoredInterfaces`: an exact name such as `ap0` or a prefix selector ending in `+` such as `wlan+`. |
-| `ignoredInterfaces` | Exact interface names (for example, `wlan0`) or case-sensitive prefix selectors ending in `+` (for example, `wlan+`), up to 64 entries. Each selector is 1–15 total ASCII characters: letters, digits, `_`, `.`, and `-`, with `+` allowed only as the final character after a non-empty prefix. |
+| `ignoredInterfaces` | Exact interface names (for example, `wlan0`) or case-sensitive prefix selectors ending in `+` (for example, `wlan+`), up to 64 entries. Each selector occupies 1–15 UTF-8 bytes including any trailing +. A single +, . or .., ASCII spaces and control characters, slashes, quotes and backslashes are invalid. |
 | `proxyPrivateCidrsV4` / `proxyPrivateCidrsV6` | Private CIDRs explicitly proxied, up to 512 per family. |
 | `bypassPrivateCidrsV4` / `bypassPrivateCidrsV6` | Private CIDRs explicitly bypassed, up to 512 per family. |
 
