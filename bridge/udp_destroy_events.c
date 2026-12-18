@@ -42,9 +42,14 @@ int bpf2socks_udp_destroy_events_open(void) {
     return fd;
 }
 
-size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lost) {
-    size_t count = 0U;
-    for (;;) {
+ssize_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lost,
+    uint32_t *destroyed_ms, uint64_t now_ms) {
+    ssize_t count = 0;
+    /* Zero is reserved for ports never seen, including across a clock wrap. */
+    uint32_t stamp = (uint32_t)now_ms ? (uint32_t)now_ms : 1U;
+    // Level-triggered epoll will deliver the remaining notifications.
+    // Bound even consecutive ENOBUFS so stop and probe deadlines still run.
+    for (unsigned reads = 0; reads < 128U; ++reads) {
         ssize_t received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
         if (received < 0) {
             if (errno == EINTR) continue;
@@ -52,7 +57,12 @@ size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lo
                 *lost = true;
                 continue;
             }
-            break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            return -1;
+        }
+        if (received == 0) {
+            errno = EIO;
+            return -1;
         }
         size_t remaining = (size_t)received;
         for (struct nlmsghdr *header = (struct nlmsghdr *)buffer;
@@ -63,7 +73,9 @@ size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lo
                 continue;
             }
             const struct inet_diag_msg *socket_info = NLMSG_DATA(header);
-            bpf2socks_udp_port_bitmap_set(port_bitmap, ntohs(socket_info->id.idiag_sport));
+            uint16_t port = ntohs(socket_info->id.idiag_sport);
+            bpf2socks_udp_port_bitmap_set(port_bitmap, port);
+            if (destroyed_ms != NULL) destroyed_ms[port] = stamp;
             ++count;
         }
     }
@@ -164,10 +176,12 @@ int bpf2socks_udp_destroy_events_probe(char *message, size_t message_size) {
     uint64_t deadline = bpf2socks_now_ms() + BPF2SOCKS_UDP_DESTROY_EVENTS_PROBE_WAIT_MILLISECONDS;
     while (!seen) {
         uint64_t now = bpf2socks_now_ms();
-        if (now >= deadline) break;
+        if (now == 0U || now >= deadline) break;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        if (poll(&pfd, 1, (int)(deadline - now)) <= 0) continue;
-        (void)bpf2socks_udp_destroy_events_drain(fd, bitmap, &lost);
+        int ready = poll(&pfd, 1, (int)(deadline - now));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0 || (pfd.revents & (POLLHUP | POLLNVAL))) break;
+        if (bpf2socks_udp_destroy_events_drain(fd, bitmap, &lost, NULL, now) < 0) break;
         seen = bpf2socks_udp_port_bitmap_has(bitmap, port);
     }
     close(fd);

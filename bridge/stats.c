@@ -42,24 +42,16 @@ struct bridge_stats_thread_args {
     char stats_path[BPF2SOCKS_MAX_PATH_LEN];
 };
 
-void bpf2socks_bridge_publish_tcp_stats(struct bpf2socks_bridge_worker *worker) {
-    if (worker == NULL || worker->config == NULL || !worker->config->debug_stats ||
-        !worker->stats_snapshot_mutex_initialized) {
-        return;
-    }
+/* A NULL deadline forces the final worker snapshot. */
+void bpf2socks_bridge_publish_stats(struct bpf2socks_bridge_worker *worker, bool udp,
+    uint64_t now_ms, uint64_t *next_publish_ms) {
+    if (!worker->stats_snapshot_mutex_initialized) return;
+    if (next_publish_ms != NULL && (!now_ms || now_ms < *next_publish_ms)) return;
     if (pthread_mutex_lock(&worker->stats_snapshot_mutex) != 0) return;
-    copy_tcp_stats(&worker->stats_snapshot, &worker->tcp_stats);
+    if (udp) copy_udp_stats(&worker->stats_snapshot, &worker->udp_stats);
+    else copy_tcp_stats(&worker->stats_snapshot, &worker->tcp_stats);
     (void)pthread_mutex_unlock(&worker->stats_snapshot_mutex);
-}
-
-void bpf2socks_bridge_publish_udp_stats(struct bpf2socks_bridge_worker *worker) {
-    if (worker == NULL || worker->config == NULL || !worker->config->debug_stats ||
-        !worker->stats_snapshot_mutex_initialized) {
-        return;
-    }
-    if (pthread_mutex_lock(&worker->stats_snapshot_mutex) != 0) return;
-    copy_udp_stats(&worker->stats_snapshot, &worker->udp_stats);
-    (void)pthread_mutex_unlock(&worker->stats_snapshot_mutex);
+    if (next_publish_ms != NULL) *next_publish_ms = now_ms + 250U;
 }
 
 static void copy_stats_snapshot(
@@ -126,22 +118,30 @@ static int write_stats_snapshot(const char *path, const struct bpf2socks_bridge_
     return 0;
 }
 
+static void publish_snapshot(struct bridge_stats_thread_args *args) {
+    struct bpf2socks_bridge_stats stats;
+    aggregate_worker_stats(args->workers, args->worker_count, &stats);
+    (void)write_stats_snapshot(args->stats_path, &stats);
+}
+
 static void *bridge_stats_thread(void *arg) {
     struct bridge_stats_thread_args *args = arg;
     if (args == NULL) return NULL;
     while (!bpf2socks_stop_requested()) {
-        struct bpf2socks_bridge_stats stats;
-        aggregate_worker_stats(args->workers, args->worker_count, &stats);
-        (void)write_stats_snapshot(args->stats_path, &stats);
+        publish_snapshot(args);
         /* Sleep one second, but end at once when the stop event fires. */
         struct pollfd stop_poll = {.fd = bpf2socks_stop_event_fd(), .events = POLLIN};
         if (stop_poll.fd < 0 || poll(&stop_poll, 1U, 1000) < 0) sleep(1U);
     }
-    struct bpf2socks_bridge_stats stats;
-    aggregate_worker_stats(args->workers, args->worker_count, &stats);
-    (void)write_stats_snapshot(args->stats_path, &stats);
+    return args;
+}
+
+void bpf2socks_bridge_stats_finish(pthread_t thread) {
+    void *args = NULL;
+    // The caller has joined every worker, including its final publication.
+    if (pthread_join(thread, &args) != 0 || args == NULL) return;
+    publish_snapshot(args);
     free(args);
-    return NULL;
 }
 
 int bpf2socks_bridge_stats_start(

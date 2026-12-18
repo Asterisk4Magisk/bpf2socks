@@ -60,31 +60,17 @@ struct bpf2socks_bridge_worker {
     pthread_mutex_t stats_snapshot_mutex;
     bool stats_snapshot_mutex_initialized;
 };
-bool bpf2socks_deadline_tcp_expired(
-    uint64_t now_ms,
-    uint64_t created_at_ms,
-    uint64_t last_activity_ms,
-    bool relay_established,
-    uint32_t connect_timeout_ms,
-    uint32_t idle_timeout_ms);
 void bpf2socks_deadline_note(uint64_t *next_deadline_ms, uint64_t deadline_ms);
-int bpf2socks_deadline_tcp_wait_timeout(
-    bool listeners_paused,
-    uint64_t next_deadline_ms,
-    uint64_t now_ms,
-    bool debug_stats);
-int bpf2socks_deadline_udp_wait_timeout(
-    uint64_t next_deadline_ms,
-    uint64_t now_ms,
-    bool debug_stats);
-void bpf2socks_bridge_publish_tcp_stats(struct bpf2socks_bridge_worker *worker);
-void bpf2socks_bridge_publish_udp_stats(struct bpf2socks_bridge_worker *worker);
+int bpf2socks_deadline_wait_timeout(uint64_t next_deadline_ms, uint64_t now_ms, bool debug_stats);
+void bpf2socks_bridge_publish_stats(struct bpf2socks_bridge_worker *worker, bool udp,
+    uint64_t now_ms, uint64_t *next_publish_ms);
 /* Publishes aggregated stats next to pid_path about once a second until stop. */
 int bpf2socks_bridge_stats_start(
     const char *pid_path,
     struct bpf2socks_bridge_worker *workers,
     uint32_t worker_count,
     pthread_t *thread);
+void bpf2socks_bridge_stats_finish(pthread_t thread);
 int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker);
 int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker);
 

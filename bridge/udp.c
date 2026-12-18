@@ -67,21 +67,6 @@ static bool resolve_client_packet(
     return true;
 }
 
-static void publish_udp_stats_if_due(
-    struct bpf2socks_bridge_worker *worker,
-    uint64_t now_ms,
-    uint64_t *next_publish_ms,
-    bool force) {
-    if (worker == NULL || worker->config == NULL || !worker->config->debug_stats || next_publish_ms == NULL) {
-        return;
-    }
-    if (!force && (now_ms == 0U || (*next_publish_ms != 0U && now_ms < *next_publish_ms))) {
-        return;
-    }
-    bpf2socks_bridge_publish_udp_stats(worker);
-    if (now_ms != 0U) *next_publish_ms = now_ms + BPF2SOCKS_UDP_STATS_PUBLISH_MILLISECONDS;
-}
-
 /* Counts a relay datagram that recvmmsg could not decode; true means skip it. */
 bool bpf2socks_udp_relay_skip_unusable(
     struct bpf2socks_bridge_worker *worker,
@@ -123,31 +108,10 @@ static void handle_udp_client_packets(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     int listener_fd,
-    uint8_t *client_payloads) {
+    struct mmsghdr *vec,
+    size_t control_size) {
     uint32_t batch = state->batch_size;
     size_t payload_stride = BPF2SOCKS_UDP_BUFFER_SIZE;
-
-    struct mmsghdr vec[batch];
-    struct iovec iov[batch];
-    struct sockaddr_storage addrs[batch];
-    char control[batch][CMSG_SPACE(sizeof(struct in_pktinfo)) +
-                        CMSG_SPACE(sizeof(struct in6_pktinfo)) +
-                        CMSG_SPACE(sizeof(struct sockaddr_in)) +
-                        CMSG_SPACE(sizeof(struct sockaddr_in6))];
-    /* Every field the kernel reads is set below; addresses and cmsgs are outputs. */
-    for (uint32_t i = 0; i < batch; ++i) {
-        iov[i].iov_base = client_payloads + (size_t)i * payload_stride;
-        iov[i].iov_len = payload_stride;
-        vec[i].msg_hdr.msg_name = &addrs[i];
-        vec[i].msg_hdr.msg_namelen = sizeof(addrs[i]);
-        vec[i].msg_hdr.msg_iov = &iov[i];
-        vec[i].msg_hdr.msg_iovlen = 1;
-        vec[i].msg_hdr.msg_control = control[i];
-        vec[i].msg_hdr.msg_controllen = sizeof(control[i]);
-        vec[i].msg_hdr.msg_flags = 0;
-        vec[i].msg_len = 0U;
-    }
-
     int received = recvmmsg(listener_fd, vec, batch, MSG_DONTWAIT, NULL);
     if (received < 0) {
         if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -165,7 +129,7 @@ static void handle_udp_client_packets(
     unsigned int dns_count = 0U;
     /* Only the first outgoing_count/dns_count entries are ever read. */
     uint64_t now_ms = bpf2socks_now_ms();
-    bpf2socks_udp_dns_expire_transactions(state, worker, now_ms);
+    bool dns_checked = false;
 
     for (int i = 0; i < received; ++i) {
         struct bpf2socks_udp_client_packet packet;
@@ -177,9 +141,9 @@ static void handle_udp_client_packets(
                 vec[i].msg_hdr.msg_flags);
             continue;
         }
-        packet.client_addr = addrs[i];
+        packet.client_addr = *(struct sockaddr_storage *)vec[i].msg_hdr.msg_name;
         packet.client_addr_len = vec[i].msg_hdr.msg_namelen;
-        packet.payload = client_payloads + (size_t)i * payload_stride;
+        packet.payload = vec[i].msg_hdr.msg_iov->iov_base;
         packet.payload_len = vec[i].msg_len;
         ++worker->udp_stats.udp_packets_from_client;
 
@@ -198,6 +162,10 @@ static void handle_udp_client_packets(
         if (bpf2socks_udp_dns_is_candidate(worker->config, &packet)) {
             struct bpf2socks_dns_packet_info dns_info;
             if (bpf2socks_dns_parse_query(packet.payload, packet.payload_len, &dns_info) == 0) {
+                if (!dns_checked) {
+                    bpf2socks_udp_dns_expire_transactions(state, worker, now_ms);
+                    dns_checked = true;
+                }
                 if (bpf2socks_udp_dns_prepare_query(
                         state,
                         worker,
@@ -279,6 +247,11 @@ static void handle_udp_client_packets(
         ++outgoing_count;
     }
 
+    /* recvmmsg overwrites both capacities for the slots it filled. */
+    for (int i = 0; i < received; ++i) {
+        vec[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
+        vec[i].msg_hdr.msg_controllen = control_size;
+    }
     bpf2socks_udp_dns_flush_outgoing(state, worker, dns_transactions, dns_channel_indices, dns_messages, dns_count);
 
     flush_udp_outgoing(state, worker, outgoing_sessions, outgoing_messages, outgoing_count);
@@ -288,7 +261,7 @@ static void handle_udp_upstream_packets(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     struct bpf2socks_udp_client_session *session,
-    uint8_t *upstream_packets) {
+    struct mmsghdr *upstream) {
     uint32_t batch = state->batch_size;
     if (bpf2socks_udp_downlink_reserve_slots(state, &batch) < 0) {
         bpf2socks_udp_downlink_waiter_tracker_mark_waiting(
@@ -300,11 +273,9 @@ static void handle_udp_upstream_packets(
         }
         return;
     }
-    size_t stride = BPF2SOCKS_UDP_BUFFER_SIZE + BPF2SOCKS_MAX_SOCKS5_UDP_HEADER;
-
     struct bpf2socks_udp_msg messages[batch];
-    int received = bpf2socks_bridge_udp_recvmmsg(session->udp_fd, messages, batch, upstream_packets,
-        stride, worker->config->flow_metadata_token);
+    int received = bpf2socks_bridge_udp_recvmmsg(session->udp_fd, messages, batch, upstream,
+        worker->config->flow_metadata_token);
     if (received <= 0) {
         int receive_errno = errno;
         bpf2socks_udp_downlink_release_reservation(state);
@@ -336,6 +307,11 @@ static void handle_udp_upstream_packets(
         struct bpf2socks_udp_reply_binding *binding = bpf2socks_udp_binding_find(
             state, session, &messages[i].addr, worker);
         if (binding == NULL) {
+            // The batch borrows bindings. Flush before eviction can recycle
+            // a source address or fd. Queued retries already pin their bindings.
+            if (state->binding_count >= state->binding_cap && downlink_batch.count &&
+                bpf2socks_udp_downlink_batch_flush(state, &downlink_batch, worker) < 0)
+                goto batch_failed;
             binding = bpf2socks_udp_binding_create_fullcone(state, session, &messages[i].addr, worker);
             if (binding == NULL) {
                 ++worker->udp_stats.udp_drops_malformed_socks5;
@@ -345,15 +321,50 @@ static void handle_udp_upstream_packets(
             ++worker->udp_stats.udp_reply_binding_hits;
             bpf2socks_udp_binding_lru_touch(state, session, binding);
         }
-        if (binding->reply_fd >= 0) {
-            if (binding->reply_raw) {
-                if (bpf2socks_udp_downlink_batch_flush(state, &downlink_batch, worker) < 0) {
+        if (binding->reply_raw && binding->reply_fd >= 0) {
+            if (bpf2socks_udp_downlink_batch_flush(state, &downlink_batch, worker) < 0)
+                goto batch_failed;
+            if (bpf2socks_udp_downlink_find_channel(session, binding, binding->reply_fd, false, true) != NULL) {
+                if (bpf2socks_udp_downlink_queue_packet(
+                        state,
+                        session,
+                        binding,
+                        &messages[i],
+                        binding->reply_fd,
+                        false,
+                        true) < 0) {
                     ++worker->udp_stats.udp_send_errors;
-                    BPF2SOCKS_LOG_THROTTLED("failed to send UDP response batch to client: errno=%d", errno);
+                    BPF2SOCKS_LOG_THROTTLED("failed to queue UDP raw response to client: errno=%d", errno);
                     drop_session_after_reservation = true;
                     goto done;
                 }
-                if (bpf2socks_udp_downlink_find_channel(session, binding, binding->reply_fd, false, true) != NULL) {
+                continue;
+            }
+            int send_result = binding->original_dst.family == AF_INET6
+                ? bpf2socks_udp_raw_send6(
+                      binding->reply_fd,
+                      session,
+                      binding,
+                      messages[i].payload,
+                      messages[i].payload_len)
+                : bpf2socks_udp_raw_send4(
+                      binding->reply_fd,
+                      session,
+                      binding,
+                      messages[i].payload,
+                      messages[i].payload_len);
+            if (send_result < 0) {
+                int send_errno = errno;
+                /* A header-included raw send is never fragmented: drop only
+                 * the datagram larger than the route MTU, not the session. */
+                if (send_errno == EMSGSIZE) {
+                    ++worker->udp_stats.udp_drops_oversized;
+                    BPF2SOCKS_LOG_THROTTLED("dropping UDP response larger than the client route MTU: len=%zu",
+                        messages[i].payload_len);
+                    continue;
+                }
+                if (bpf2socks_udp_downlink_classify_send_result(-1, 1U, send_errno) ==
+                    BPF2SOCKS_UDP_DOWNLINK_SEND_RETRY) {
                     if (bpf2socks_udp_downlink_queue_packet(
                             state,
                             session,
@@ -361,104 +372,40 @@ static void handle_udp_upstream_packets(
                             &messages[i],
                             binding->reply_fd,
                             false,
-                            true) < 0) {
-                        ++worker->udp_stats.udp_send_errors;
-                        BPF2SOCKS_LOG_THROTTLED("failed to queue UDP raw response to client: errno=%d", errno);
-                        drop_session_after_reservation = true;
-                        goto done;
-                    }
-                    continue;
-                }
-                int send_result = binding->original_dst.family == AF_INET6
-                    ? bpf2socks_udp_raw_send6(
-                          binding->reply_fd,
-                          session,
-                          binding,
-                          messages[i].payload,
-                          messages[i].payload_len)
-                    : bpf2socks_udp_raw_send4(
-                          binding->reply_fd,
-                          session,
-                          binding,
-                          messages[i].payload,
-                          messages[i].payload_len);
-                if (send_result < 0) {
-                    int send_errno = errno;
-                    /* A header-included raw send is never fragmented: drop only
-                     * the datagram larger than the route MTU, not the session. */
-                    if (send_errno == EMSGSIZE) {
-                        ++worker->udp_stats.udp_drops_oversized;
-                        BPF2SOCKS_LOG_THROTTLED("dropping UDP response larger than the client route MTU: len=%zu",
-                            messages[i].payload_len);
+                            true) == 0) {
                         continue;
                     }
-                    if (bpf2socks_udp_downlink_classify_send_result(-1, 1U, send_errno) ==
-                        BPF2SOCKS_UDP_DOWNLINK_SEND_RETRY) {
-                        if (bpf2socks_udp_downlink_queue_packet(
-                                state,
-                                session,
-                                binding,
-                                &messages[i],
-                                binding->reply_fd,
-                                false,
-                                true) == 0) {
-                            continue;
-                        }
-                    }
-                    ++worker->udp_stats.udp_send_errors;
-                    BPF2SOCKS_LOG_THROTTLED("failed to send UDP response to client: errno=%d", errno);
-                    drop_session_after_reservation = true;
-                    goto done;
                 }
-                uint64_t now_ms = bpf2socks_now_ms();
-                session->last_seen_ms = now_ms;
-                binding->last_seen_ms = now_ms;
-                bpf2socks_udp_lru_touch(state, session);
-                ++worker->udp_stats.udp_packets_to_client;
-                ++worker->udp_stats.udp_copy_sends;
-            } else {
-                if (bpf2socks_udp_downlink_batch_queue(
-                        state,
-                        &downlink_batch,
-                        worker,
-                        session,
-                        binding,
-                        &messages[i],
-                        binding->reply_fd,
-                        false) < 0) {
-                    ++worker->udp_stats.udp_send_errors;
-                    BPF2SOCKS_LOG_THROTTLED("failed to send UDP response batch to client: errno=%d", errno);
-                    drop_session_after_reservation = true;
-                    goto done;
-                }
-            }
-        } else {
-            int reply_listener_fd = session->client_addr.ss_family == AF_INET6 && worker->udp6_listener_fd >= 0
-                ? worker->udp6_listener_fd
-                : worker->udp4_listener_fd;
-            if (bpf2socks_udp_downlink_batch_queue(
-                    state,
-                    &downlink_batch,
-                    worker,
-                    session,
-                    binding,
-                    &messages[i],
-                    reply_listener_fd,
-                    true) < 0) {
                 ++worker->udp_stats.udp_send_errors;
-                BPF2SOCKS_LOG_THROTTLED("failed to send UDP response batch to client: errno=%d", errno);
+                BPF2SOCKS_LOG_THROTTLED("failed to send UDP response to client: errno=%d", errno);
                 drop_session_after_reservation = true;
                 goto done;
             }
+            uint64_t now_ms = bpf2socks_now_ms();
+            session->last_seen_ms = now_ms;
+            binding->last_seen_ms = now_ms;
+            bpf2socks_udp_lru_touch(state, session);
+            ++worker->udp_stats.udp_packets_to_client;
+            ++worker->udp_stats.udp_copy_sends;
+            continue;
         }
+
+        bool use_pktinfo = binding->reply_fd < 0;
+        int fd = binding->reply_fd;
+        if (use_pktinfo) {
+            fd = session->client_addr.ss_family == AF_INET6 && worker->udp6_listener_fd >= 0
+                ? worker->udp6_listener_fd : worker->udp4_listener_fd;
+        }
+        if (bpf2socks_udp_downlink_batch_queue(state, &downlink_batch, worker,
+                session, binding, &messages[i], fd, use_pktinfo) < 0) goto batch_failed;
     }
 
-    if (bpf2socks_udp_downlink_batch_flush(state, &downlink_batch, worker) < 0) {
-        ++worker->udp_stats.udp_send_errors;
-        BPF2SOCKS_LOG_THROTTLED("failed to send UDP response batch to client: errno=%d", errno);
-        drop_session_after_reservation = true;
-    }
+    if (bpf2socks_udp_downlink_batch_flush(state, &downlink_batch, worker) == 0) goto done;
 
+batch_failed:
+    ++worker->udp_stats.udp_send_errors;
+    BPF2SOCKS_LOG_THROTTLED("failed to send UDP response batch to client: errno=%d", errno);
+    drop_session_after_reservation = true;
 done:
     bpf2socks_udp_downlink_release_reservation(state);
     if (drop_session_after_reservation) {
@@ -647,6 +594,7 @@ static uint64_t udp_next_deadline(
         }
     }
     bpf2socks_deadline_note(&next, state->release_retry_due_ms);
+    if (state->downlink_retries) bpf2socks_deadline_note(&next, state->downlink_retries->retry_ms);
     for (const struct bpf2socks_udp_reply_binding *binding = state->binding_lru_head;
          binding != NULL && binding->used;
          binding = binding->global_lru_next) {
@@ -688,23 +636,28 @@ static void udp_run_maintenance(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     uint64_t *next_stats_publish_ms) {
-    bpf2socks_udp_downlink_free_retired(state);
-    bpf2socks_udp_downlink_resume_budget_waiters(state);
-    bpf2socks_udp_binding_expire_idle(state, worker);
-    bpf2socks_udp_session_expire_handshakes(state, worker, bpf2socks_now_ms());
-    bpf2socks_udp_session_expire_idle(state);
-    bpf2socks_udp_release_retry(state, worker, bpf2socks_now_ms());
-    bpf2socks_udp_dns_expire_transactions(state, worker, bpf2socks_now_ms());
-    bpf2socks_udp_dns_expire_handshakes(state, bpf2socks_now_ms());
-    bpf2socks_udp_downlink_free_retired(state);
-    if (udp_has_budget_waiters(state)) {
-        /* Register first, then re-check, so a release in between still wakes us. */
-        bpf2socks_udp_budget_wait(state->pending_budget, state->worker_id);
-        bpf2socks_udp_downlink_resume_budget_waiters(state);
+    uint64_t now_ms = bpf2socks_now_ms();
+    if (now_ms >= state->next_deadline_ms) {
+        bpf2socks_udp_binding_expire_idle(state, worker, now_ms);
+        bpf2socks_udp_session_expire_handshakes(state, worker, now_ms);
+        bpf2socks_udp_session_expire_idle(state, now_ms);
+        bpf2socks_udp_release_retry(state, worker, now_ms);
+        bpf2socks_udp_downlink_rearm_due(state, now_ms);
+        bpf2socks_udp_dns_expire_transactions(state, worker, now_ms);
+        bpf2socks_udp_dns_expire_handshakes(state, now_ms);
     }
-    publish_udp_stats_if_due(worker, bpf2socks_now_ms(), next_stats_publish_ms, false);
+    if (udp_has_budget_waiters(state)) {
+        bpf2socks_udp_downlink_resume_budget_waiters(state);
+        if (udp_has_budget_waiters(state)) {
+            /* Register first, then re-check, so a release in between still wakes us. */
+            bpf2socks_udp_budget_wait(state->pending_budget, state->worker_id);
+            bpf2socks_udp_downlink_resume_budget_waiters(state);
+        }
+    }
+    bpf2socks_udp_downlink_free_retired(state);
+    bpf2socks_bridge_publish_stats(worker, true, now_ms, next_stats_publish_ms);
     bpf2socks_udp_release_disarm_if_idle(state);
-    state->next_deadline_ms = udp_next_deadline(state, worker->config, bpf2socks_now_ms());
+    state->next_deadline_ms = udp_next_deadline(state, worker->config, now_ms);
 }
 
 int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
@@ -712,23 +665,8 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
     struct bpf2socks_udp_state state;
     if (init_state(&state, worker) < 0) return -1;
 
-    uint32_t batch = state.batch_size;
-    size_t payload_stride = BPF2SOCKS_UDP_BUFFER_SIZE;
-    size_t upstream_stride = payload_stride + BPF2SOCKS_MAX_SOCKS5_UDP_HEADER;
-
-    uint8_t *client_payloads = calloc(batch, payload_stride);
-    uint8_t *upstream_packets = calloc(batch, upstream_stride);
-    if (client_payloads == NULL || upstream_packets == NULL) {
-        free(client_payloads);
-        free(upstream_packets);
-        free_state(&state);
-        return -1;
-    }
-
     state.epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (state.epoll_fd < 0) {
-        free(client_payloads);
-        free(upstream_packets);
         free_state(&state);
         return -1;
     }
@@ -738,8 +676,6 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
     int stop_fd = bpf2socks_stop_event_fd();
     if (stop_fd < 0 || epoll_ctl(state.epoll_fd, EPOLL_CTL_ADD, stop_fd, &stop_event) != 0) {
         int saved = stop_fd < 0 ? EINVAL : errno;
-        free(client_payloads);
-        free(upstream_packets);
         free_state(&state);
         errno = saved;
         return -1;
@@ -750,8 +686,6 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
     state.budget_wake_ref.fd = state.budget_wake_fd;
     if (state.budget_wake_fd < 0 ||
         bpf2socks_udp_epoll_add(&state, state.budget_wake_fd, &state.budget_wake_ref) < 0) {
-        free(client_payloads);
-        free(upstream_packets);
         free_state(&state);
         return -1;
     }
@@ -759,42 +693,67 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
     state.destroy_events_fd = bpf2socks_udp_destroy_events_open();
     state.destroy_events_ref.kind = BPF2SOCKS_UDP_FD_DESTROY_EVENTS;
     state.destroy_events_ref.fd = state.destroy_events_fd;
-    if (state.released_ports == NULL || state.port_destroyed_ms == NULL || state.destroy_events_fd < 0 ||
-        bpf2socks_udp_epoll_add(&state, state.destroy_events_fd, &state.destroy_events_ref) < 0) {
+    if (state.released_ports == NULL || state.port_destroyed_ms == NULL || state.destroy_events_fd < 0) {
         int saved = (state.released_ports == NULL || state.port_destroyed_ms == NULL) ? ENOMEM : errno;
         bpf2socks_log("UDP socket destroy notifications are unavailable: errno=%d", saved);
-        free(client_payloads);
-        free(upstream_packets);
         free_state(&state);
         errno = saved;
         return -1;
     }
-    state.destroy_events_armed = true;
     state.listener4_ref.fd = worker->udp4_listener_fd;
     if (bpf2socks_udp_epoll_add(&state, worker->udp4_listener_fd, &state.listener4_ref) < 0) {
-        free(client_payloads);
-        free(upstream_packets);
         free_state(&state);
         return -1;
     }
     if (worker->udp6_listener_fd >= 0) {
         state.listener6_ref.fd = worker->udp6_listener_fd;
         if (bpf2socks_udp_epoll_add(&state, worker->udp6_listener_fd, &state.listener6_ref) < 0) {
-            free(client_payloads);
-            free(upstream_packets);
             free_state(&state);
             return -1;
         }
+    }
+
+    /* Handlers run serially. Pending packets own copies, so both directions
+     * can share the payload storage and reuse their receive vectors. */
+    const uint32_t batch = state.batch_size;
+    const size_t stride = BPF2SOCKS_UDP_BUFFER_SIZE + BPF2SOCKS_MAX_SOCKS5_UDP_HEADER;
+    uint8_t *payloads = malloc(batch * stride);
+    if (payloads == NULL) {
+        free_state(&state);
+        errno = ENOMEM;
+        return -1;
+    }
+    struct mmsghdr client[batch], upstream[batch];
+    struct iovec client_iov[batch], upstream_iov[batch];
+    struct sockaddr_storage addrs[batch];
+    _Alignas(struct cmsghdr) char control[batch][CMSG_SPACE(sizeof(struct in_pktinfo)) +
+        CMSG_SPACE(sizeof(struct in6_pktinfo)) + CMSG_SPACE(sizeof(struct sockaddr_in)) +
+        CMSG_SPACE(sizeof(struct sockaddr_in6))];
+    for (uint32_t i = 0; i < batch; ++i) {
+        uint8_t *slot = payloads + i * stride;
+        client_iov[i] = (struct iovec){slot, BPF2SOCKS_UDP_BUFFER_SIZE};
+        upstream_iov[i] = (struct iovec){slot, stride};
+        client[i].msg_hdr = (struct msghdr){
+            .msg_iov = &client_iov[i], .msg_iovlen = 1,
+            .msg_name = &addrs[i], .msg_namelen = sizeof(addrs[i]),
+            .msg_control = control[i], .msg_controllen = sizeof(control[i]),
+        };
+        upstream[i].msg_hdr = (struct msghdr){.msg_iov = &upstream_iov[i], .msg_iovlen = 1};
     }
 
     int result = 0;
     int wait_errno = 0;
     uint64_t next_stats_publish_ms = 0U;
     while (!bpf2socks_stop_requested()) {
-        int timeout = bpf2socks_deadline_udp_wait_timeout(
+        if (state.release_error) {
+            wait_errno = state.release_error;
+            result = -1;
+            break;
+        }
+        int timeout = bpf2socks_deadline_wait_timeout(
             state.next_deadline_ms,
-            bpf2socks_now_ms(),
-            worker->config->debug_stats);
+            state.next_deadline_ms == BPF2SOCKS_NO_DEADLINE ? 0U : bpf2socks_now_ms(),
+            worker->stats_snapshot_mutex_initialized);
         int ready = epoll_wait(state.epoll_fd, state.events, (int)state.event_cap, timeout);
         if (ready < 0 && errno == EINTR) {
             continue;
@@ -805,16 +764,15 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
             break;
         }
         if (bpf2socks_stop_requested()) break;
-        if (ready == 0) {
-            udp_run_maintenance(&state, worker, &next_stats_publish_ms);
-            continue;
-        }
         /* Earlier events may recycle a session or DNS channel referenced later. */
         bool destroyed = false;
         for (int i = 0; i < ready; ++i) {
             struct bpf2socks_udp_fd_ref *ref = state.events[i].data.ptr;
             state.event_generations[i] = ref == NULL ? 0U : ref->generation;
-            if (ref == &state.destroy_events_ref) destroyed = true;
+            if (ref == &state.destroy_events_ref) {
+                if (state.events[i].events & EPOLLHUP) state.release_error = EIO;
+                destroyed = true;
+            }
         }
         /* Retire closed owners before delivering replies ready in the same batch. */
         if (destroyed) bpf2socks_udp_release_handle_events(&state, worker, bpf2socks_now_ms());
@@ -823,14 +781,33 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
             if (ref == NULL || ref->generation != state.event_generations[i]) continue;
             uint32_t events = state.events[i].events;
             if (ref->kind == BPF2SOCKS_UDP_FD_BUDGET_WAKE) {
-                uint64_t wakeups = 0U;
-                (void)read(state.budget_wake_fd, &wakeups, sizeof(wakeups));
+                uint64_t wakeups;
+                if ((events & EPOLLHUP) || (read(state.budget_wake_fd, &wakeups, sizeof(wakeups)) < 0 &&
+                        errno != EAGAIN && errno != EINTR)) {
+                    wait_errno = (events & EPOLLHUP) ? EIO : errno;
+                    result = -1;
+                    break;
+                }
                 continue;
             }
-            if ((events & EPOLLIN) != 0 && ref->kind == BPF2SOCKS_UDP_FD_LISTENER4) {
-                handle_udp_client_packets(&state, worker, worker->udp4_listener_fd, client_payloads);
-            } else if ((events & EPOLLIN) != 0 && ref->kind == BPF2SOCKS_UDP_FD_LISTENER6) {
-                handle_udp_client_packets(&state, worker, worker->udp6_listener_fd, client_payloads);
+            if (ref->kind == BPF2SOCKS_UDP_FD_LISTENER4 || ref->kind == BPF2SOCKS_UDP_FD_LISTENER6) {
+                /* Consume asynchronous datagram errors even without a readable packet. */
+                if (events & EPOLLERR) {
+                    int error;
+                    socklen_t size = sizeof(error);
+                    if (getsockopt(ref->fd, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
+                        wait_errno = errno;
+                        result = -1;
+                        break;
+                    }
+                    ++worker->udp_stats.udp_send_errors;
+                }
+                if (events & EPOLLHUP) {
+                    wait_errno = EIO;
+                    result = -1;
+                    break;
+                }
+                if (events & EPOLLIN) handle_udp_client_packets(&state, worker, ref->fd, client, sizeof(control[0]));
             } else if (ref->kind == BPF2SOCKS_UDP_FD_SESSION_CONTROL &&
                 ref->session != NULL &&
                 ref->session->used) {
@@ -849,7 +826,7 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
                 if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
                     bpf2socks_udp_session_drop(&state, ref->session);
                 } else if ((events & EPOLLIN) != 0) {
-                    handle_udp_upstream_packets(&state, worker, ref->session, upstream_packets);
+                    handle_udp_upstream_packets(&state, worker, ref->session, upstream);
                 }
             } else if (ref->kind == BPF2SOCKS_UDP_FD_DOWNLINK &&
                 ref->downlink != NULL &&
@@ -877,16 +854,16 @@ int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker) {
                 if ((events & (EPOLLERR | EPOLLHUP)) != 0) {
                     bpf2socks_udp_dns_close_channel(&state, channel, bpf2socks_now_ms());
                 } else if ((events & EPOLLIN) != 0) {
-                    bpf2socks_udp_dns_handle_upstream(&state, worker, channel, upstream_packets);
+                    bpf2socks_udp_dns_handle_upstream(&state, worker, channel, upstream);
                 }
             }
         }
+        if (result != 0) break;
         udp_run_maintenance(&state, worker, &next_stats_publish_ms);
     }
 
-    publish_udp_stats_if_due(worker, bpf2socks_now_ms(), &next_stats_publish_ms, true);
-    free(client_payloads);
-    free(upstream_packets);
+    bpf2socks_bridge_publish_stats(worker, true, 0U, NULL);
+    free(payloads);
     free_state(&state);
     if (result != 0) errno = wait_errno;
     return result;

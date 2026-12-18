@@ -327,44 +327,6 @@ static int parse_socks5_udp_datagram(uint8_t *packet, size_t len, struct bpf2soc
     return 0;
 }
 
-int bpf2socks_socks5_udp_recvmmsg(
-    int udp_fd,
-    struct bpf2socks_udp_msg *messages,
-    unsigned int count,
-    uint8_t *packet_buffer,
-    size_t packet_stride) {
-    if (udp_fd < 0 || messages == NULL || count == 0U || packet_buffer == NULL ||
-        packet_stride <= BPF2SOCKS_SOCKS5_UDP_HEADER_CAP) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    struct mmsghdr vec[count];
-    struct iovec iov[count];
-    for (unsigned int i = 0; i < count; ++i) {
-        iov[i].iov_base = packet_buffer + packet_stride * i;
-        iov[i].iov_len = packet_stride;
-        vec[i].msg_hdr = (struct msghdr){.msg_iov = &iov[i], .msg_iovlen = 1U};
-        vec[i].msg_len = 0U;
-    }
-
-    int received = recvmmsg(udp_fd, vec, count, MSG_DONTWAIT, NULL);
-    if (received <= 0) return received;
-
-    for (int i = 0; i < received; ++i) {
-        memset(&messages[i], 0, sizeof(messages[i]));
-        if ((vec[i].msg_hdr.msg_flags & MSG_TRUNC) != 0 || vec[i].msg_len > packet_stride) {
-            messages[i].error = EMSGSIZE;
-            continue;
-        }
-        messages[i].error = parse_socks5_udp_datagram(
-            packet_buffer + packet_stride * (size_t)i,
-            vec[i].msg_len,
-            &messages[i]);
-    }
-    return received;
-}
-
 /* The internal bridge uses authenticated PROXY v2, without a SOCKS handshake. */
 int bpf2socks_flow_sockaddr(const struct bpf2socks_sockaddr *a, struct sockaddr_storage *out) {
     memset(out, 0, sizeof(*out));
@@ -417,30 +379,27 @@ int bpf2socks_bridge_udp_sendmmsg(int fd, const struct sockaddr *relay, socklen_
 }
 
 int bpf2socks_bridge_udp_recvmmsg(int fd, struct bpf2socks_udp_msg *messages, unsigned int count,
-    uint8_t *buffer, size_t stride, const char *token) {
-    if (!token[0]) return bpf2socks_socks5_udp_recvmmsg(fd, messages, count, buffer, stride);
-    if (!count) {
+    struct mmsghdr *vec, const char *token) {
+    if (fd < 0 || !messages || !count || !vec || !token) {
         errno = EINVAL;
         return -1;
-    }
-    struct mmsghdr vec[count];
-    struct iovec iov[count];
-    memset(vec, 0, sizeof(vec));
-    for (unsigned int i = 0; i < count; ++i) {
-        iov[i] = (struct iovec){buffer + stride * i, stride};
-        vec[i].msg_hdr = (struct msghdr){.msg_iov = &iov[i], .msg_iovlen = 1};
     }
     int received = recvmmsg(fd, vec, count, MSG_DONTWAIT, NULL);
     for (int i = 0; i < received; ++i) {
         struct bpf2socks_udp_msg *m = &messages[i];
         memset(m, 0, sizeof(*m));
-        if (vec[i].msg_hdr.msg_flags & MSG_TRUNC) {
+        const struct iovec *iov = vec[i].msg_hdr.msg_iov;
+        uint8_t *packet = iov->iov_base;
+        if ((vec[i].msg_hdr.msg_flags & MSG_TRUNC) || vec[i].msg_len > iov->iov_len) {
             m->error = EMSGSIZE;
             continue;
         }
+        if (!token[0]) {
+            m->error = parse_socks5_udp_datagram(packet, vec[i].msg_len, m);
+            continue;
+        }
         struct sockaddr_storage source, destination;
-        size_t n =
-            flow_metadata_decode(buffer + stride * i, vec[i].msg_len, &source, &destination, token);
+        size_t n = flow_metadata_decode(packet, vec[i].msg_len, &source, &destination, token);
         if (!n) {
             m->error = EPROTO;
             continue;
@@ -455,7 +414,7 @@ int bpf2socks_bridge_udp_recvmmsg(int fd, struct bpf2socks_udp_msg *messages, un
             m->addr.port = ntohs(v->sin6_port);
             memcpy(m->addr.addr, &v->sin6_addr, 16);
         }
-        m->payload = buffer + stride * i + n;
+        m->payload = packet + n;
         m->payload_len = vec[i].msg_len - n;
     }
     return received;

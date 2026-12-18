@@ -10,6 +10,13 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+int bpf2socks_route_open(uint32_t groups);
+/* Back off on repeated failures. Stop interrupts both the delay and the retry loop. */
+int bpf2socks_route_resubscribe(int *fd, int stop_fd, uint32_t groups, int *delay_ms);
+
+/* Netlink data or overflow: 1, timeout: 0, stop or terminal error: -1. */
+int bpf2socks_netlink_wait(int fd, int stop_fd, int timeout_ms);
+
 /* A socket buffer size within 4 KiB..4 MiB; 0 selects fallback. */
 uint32_t bpf2socks_socket_clamp_buffer(uint32_t requested, uint32_t fallback);
 void bpf2socks_socket_tune_buffers(int fd, uint32_t recv_size, uint32_t send_size);

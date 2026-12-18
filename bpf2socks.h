@@ -59,7 +59,7 @@
 #define BPF2SOCKS_DEFAULT_UDP_IDLE_TIMEOUT_MILLISECONDS 60000U
 #define BPF2SOCKS_MIN_UDP_IDLE_TIMEOUT_MILLISECONDS 1000U
 #define BPF2SOCKS_MAX_UDP_IDLE_TIMEOUT_MILLISECONDS 86400000U
-/* A closed client's session still delivering replies is checked again after this. */
+/* Delay before confirming a new session on a recently destroyed port. */
 #define BPF2SOCKS_UDP_RELEASE_RETRY_MILLISECONDS 100U
 /*
  * A datagram still queued when its client closed can create a session after

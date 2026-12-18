@@ -50,20 +50,11 @@ int bpf2socks_socks5_udp_sendmmsg(
     socklen_t relay_addr_len,
     const struct bpf2socks_udp_msg *messages,
     unsigned int count);
-/*
- * Returns the number of datagrams dequeued. A truncated or malformed datagram
- * only sets that message's error, so one bad reply never discards the batch.
- */
-int bpf2socks_socks5_udp_recvmmsg(
-    int udp_fd,
-    struct bpf2socks_udp_msg *messages,
-    unsigned int count,
-    uint8_t *packet_buffer,
-    size_t packet_stride);
-
 int bpf2socks_bridge_udp_sendmmsg(int fd, const struct sockaddr *relay, socklen_t relay_len,
     const struct bpf2socks_udp_msg *messages, unsigned int count, const char *token);
+struct mmsghdr;
+/* Each slot has one iovec. Malformed datagrams set only that message's error. */
 int bpf2socks_bridge_udp_recvmmsg(int fd, struct bpf2socks_udp_msg *messages, unsigned int count,
-    uint8_t *buffer, size_t stride, const char *token);
+    struct mmsghdr *vec, const char *token);
 int bpf2socks_flow_sockaddr(const struct bpf2socks_sockaddr *address, struct sockaddr_storage *out);
 #endif

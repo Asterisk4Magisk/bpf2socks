@@ -5,12 +5,12 @@
 #include "bpf/syscall.h"
 #include "bpf2socks.h"
 #include "core/log.h"
+#include "core/socket_util.h"
 
 #include <errno.h>
 #include <linux/fib_rules.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -43,6 +43,7 @@ struct bpf2socks_network_runtime {
     int netlink_fd;
     int stop_fd;
     int map_fd;
+    bool refresh_pending;
     _Atomic bool stop_requested;
 };
 
@@ -52,23 +53,8 @@ struct network_rules {
     uint32_t explicit_netids[BPF2SOCKS_MAX_RULE_TABLES];
     uint32_t explicit_tables[BPF2SOCKS_MAX_RULE_TABLES];
     size_t explicit_count;
+    bool overflow;
 };
-
-static int open_rule_netlink(uint32_t groups) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    struct sockaddr_nl local;
-    memset(&local, 0, sizeof(local));
-    local.nl_family = AF_NETLINK;
-    local.nl_groups = groups;
-    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
 
 static void note_rule(const struct nlmsghdr *nh, struct network_rules *rules) {
     if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct fib_rule_hdr))) return;
@@ -97,19 +83,19 @@ static void note_rule(const struct nlmsghdr *nh, struct network_rules *rules) {
     if (mark == 0U && mask == BPF2SOCKS_FWMARK_NETID_MASK) {
         if (rules->default_table_count < BPF2SOCKS_MAX_RULE_TABLES) {
             rules->default_tables[rules->default_table_count++] = table;
-        }
+        } else rules->overflow = true;
     } else if (mask == BPF2SOCKS_FWMARK_EXPLICIT_MASK && (mark & BPF2SOCKS_FWMARK_EXPLICIT) != 0U &&
         (mark & BPF2SOCKS_FWMARK_NETID_MASK) != 0U) {
         if (rules->explicit_count < BPF2SOCKS_MAX_RULE_TABLES) {
             rules->explicit_netids[rules->explicit_count] = mark & BPF2SOCKS_FWMARK_NETID_MASK;
             rules->explicit_tables[rules->explicit_count] = table;
             ++rules->explicit_count;
-        }
+        } else rules->overflow = true;
     }
 }
 
 static int dump_rules(struct network_rules *rules) {
-    int fd = open_rule_netlink(0U);
+    int fd = bpf2socks_route_open(0U);
     if (fd < 0) return -1;
     struct {
         struct nlmsghdr nh;
@@ -145,6 +131,11 @@ static int dump_rules(struct network_rules *rules) {
              remaining >= (int)sizeof(struct nlmsghdr) && nh->nlmsg_len >= sizeof(struct nlmsghdr) &&
                  (int)nh->nlmsg_len <= remaining;
              nh = NLMSG_NEXT(nh, remaining)) {
+            if ((nh->nlmsg_flags & NLM_F_DUMP_INTR) || rules->overflow) {
+                close(fd);
+                errno = rules->overflow ? EOVERFLOW : EAGAIN;
+                return -1;
+            }
             if (nh->nlmsg_type == NLMSG_DONE) {
                 close(fd);
                 return 0;
@@ -176,26 +167,23 @@ static bool netid_is_default(const struct network_rules *rules, uint32_t netid) 
     return false;
 }
 
-/*
- * Writes the default netIds, removes stale ones, then (re)publishes the ready
- * key. Without a usable rule set the ready key is removed, which keeps every
- * explicitly bound socket on the proxy rather than guessing.
- */
+static int withdraw_default_networks(int map_fd) {
+    uint32_t key = BPF2SOCKS_DEFAULT_NETWORK_READY_KEY;
+    if (bpf2socks_bpf_map_delete(map_fd, &key) == 0 || errno == ENOENT) return 0;
+    bpf2socks_log("failed to withdraw default network readiness: errno=%d", errno);
+    return -1;
+}
+
 static int refresh_default_networks(int map_fd) {
-    struct network_rules rules;
-    memset(&rules, 0, sizeof(rules));
+    struct network_rules rules = {0};
     uint32_t ready_key = BPF2SOCKS_DEFAULT_NETWORK_READY_KEY;
     uint8_t present = 1U;
-    int dumped = dump_rules(&rules);
-    if (dumped < 0 || rules.default_table_count == 0U) {
-        int saved = dumped < 0 ? errno : ENOENT;
-        (void)bpf2socks_bpf_map_delete(map_fd, &ready_key);
-        errno = saved;
-        return -1;
-    }
+    if (dump_rules(&rules) < 0) goto failed;
+    // Offline is a valid state. Wait for the next rule event without polling.
+    if (!rules.default_table_count) return withdraw_default_networks(map_fd);
     for (size_t index = 0U; index < rules.explicit_count; ++index) {
         uint32_t netid = rules.explicit_netids[index];
-        if (netid_is_default(&rules, netid) && bpf2socks_bpf_map_update(map_fd, &netid, &present) < 0) return -1;
+        if (netid_is_default(&rules, netid) && bpf2socks_bpf_map_update(map_fd, &netid, &present) < 0) goto failed;
     }
     uint32_t key;
     uint32_t next;
@@ -203,49 +191,65 @@ static int refresh_default_networks(int map_fd) {
     uint32_t stale[BPF2SOCKS_MAX_RULE_TABLES];
     size_t stale_count = 0U;
     while (bpf2socks_bpf_map_next_key(map_fd, cursor, &next) == 0) {
-        if (next != ready_key && !netid_is_default(&rules, next) && stale_count < BPF2SOCKS_MAX_RULE_TABLES) {
+        if (next != ready_key && !netid_is_default(&rules, next)) {
+            if (stale_count == BPF2SOCKS_MAX_RULE_TABLES) {
+                errno = EOVERFLOW;
+                goto failed;
+            }
             stale[stale_count++] = next;
         }
         key = next;
         cursor = &key;
     }
-    for (size_t index = 0U; index < stale_count; ++index) (void)bpf2socks_bpf_map_delete(map_fd, &stale[index]);
-    return bpf2socks_bpf_map_update(map_fd, &ready_key, &present);
+    if (errno != ENOENT) goto failed;
+    for (size_t index = 0U; index < stale_count; ++index) {
+        if (bpf2socks_bpf_map_delete(map_fd, &stale[index]) < 0 && errno != ENOENT) goto failed;
+    }
+    if (bpf2socks_bpf_map_update(map_fd, &ready_key, &present) == 0) return 0;
+
+failed:
+    // Never keep interpreting missing entries as bypasses after a partial update.
+    (void)withdraw_default_networks(map_fd);
+    return -1;
 }
 
-static bool drain_rule_messages(int fd) {
+static int drain_rule_messages(int fd) {
     char buf[8192];
-    bool changed = false;
-    for (;;) {
+    for (unsigned int batch = 0; batch < 128U; ++batch) {
         ssize_t len = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
-        if (len < 0 && errno == EINTR) continue;
-        if (len < 0 && errno == ENOBUFS) {
-            changed = true;
-            continue;
-        }
-        if (len <= 0) return changed;
-        changed = true;
+        if (len < 0 && (errno == EINTR || errno == ENOBUFS)) continue;
+        if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        if (len <= 0) return -1;
     }
+    return 0;
+}
+
+static int process_rule_changes(struct bpf2socks_network_runtime *networks) {
+    int fd = networks->netlink_fd;
+    int stop = networks->stop_fd;
+    if (bpf2socks_netlink_wait(fd, stop, -1) < 0 || drain_rule_messages(fd) < 0) return -1;
+    // Let a burst of rule changes settle before taking a snapshot.
+    if (bpf2socks_netlink_wait(-1, stop, BPF2SOCKS_NETWORK_RULE_SETTLE_MILLISECONDS) < 0 ||
+        drain_rule_messages(fd) < 0) return -1;
+    return refresh_default_networks(networks->map_fd);
 }
 
 static void *network_selection_thread(void *arg) {
     struct bpf2socks_network_runtime *networks = arg;
+    int delay_ms = 250;
     while (!atomic_load_explicit(&networks->stop_requested, memory_order_acquire)) {
-        struct pollfd pfds[2] = {
-            {.fd = networks->netlink_fd, .events = POLLIN},
-            {.fd = networks->stop_fd, .events = POLLIN},
-        };
-        int ready = poll(pfds, 2U, -1);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0 || (pfds[1].revents & POLLIN) != 0) break;
-        if (!drain_rule_messages(networks->netlink_fd)) continue;
-        /* A network switch rewrites many rules: let the burst settle first. */
-        struct pollfd stop = {.fd = networks->stop_fd, .events = POLLIN};
-        if (poll(&stop, 1U, BPF2SOCKS_NETWORK_RULE_SETTLE_MILLISECONDS) > 0) break;
-        (void)drain_rule_messages(networks->netlink_fd);
-        if (refresh_default_networks(networks->map_fd) < 0) {
-            bpf2socks_log("default network refresh failed; explicitly bound sockets stay proxied: errno=%d", errno);
+        if (!networks->refresh_pending && process_rule_changes(networks) == 0) {
+            delay_ms = 250;
+            continue;
         }
+        if (atomic_load_explicit(&networks->stop_requested, memory_order_acquire)) break;
+        (void)withdraw_default_networks(networks->map_fd);
+        bpf2socks_log("default network monitor interrupted, resubscribing");
+        do {
+            if (bpf2socks_route_resubscribe(&networks->netlink_fd, networks->stop_fd,
+                    RTMGRP_IPV4_RULE, &delay_ms) < 0) return NULL;
+        } while (refresh_default_networks(networks->map_fd) < 0);
+        networks->refresh_pending = false;
     }
     return NULL;
 }
@@ -259,7 +263,7 @@ int bpf2socks_network_selection_start(struct bpf2socks_bpf_runtime *runtime) {
     if (networks == NULL) return -1;
     networks->map_fd = runtime->default_network_map_fd;
     atomic_init(&networks->stop_requested, false);
-    networks->netlink_fd = open_rule_netlink(RTMGRP_IPV4_RULE);
+    networks->netlink_fd = bpf2socks_route_open(RTMGRP_IPV4_RULE);
     networks->stop_fd = eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
     if (networks->netlink_fd < 0 || networks->stop_fd < 0) {
         int saved = errno;
@@ -269,9 +273,7 @@ int bpf2socks_network_selection_start(struct bpf2socks_bpf_runtime *runtime) {
         errno = saved;
         return -1;
     }
-    if (refresh_default_networks(networks->map_fd) < 0) {
-        bpf2socks_log("default networks unknown; explicitly bound sockets stay proxied: errno=%d", errno);
-    }
+    networks->refresh_pending = refresh_default_networks(networks->map_fd) < 0;
     int thread_result = pthread_create(&networks->thread, NULL, network_selection_thread, networks);
     if (thread_result != 0) {
         close(networks->netlink_fd);
@@ -296,6 +298,6 @@ void bpf2socks_network_selection_stop(struct bpf2socks_bpf_runtime *runtime) {
     } while (written < 0 && errno == EINTR);
     (void)pthread_join(networks->thread, NULL);
     close(networks->stop_fd);
-    close(networks->netlink_fd);
+    if (networks->netlink_fd >= 0) close(networks->netlink_fd);
     free(networks);
 }

@@ -295,6 +295,7 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
 
     int result = -1;
     pthread_t stats_thread;
+    bool want_stats = config->debug_stats && pid_file_enabled(pid_path);
     bool stats_started = false;
     bool pid_file_written = false;
     for (uint32_t i = 0; i < worker_count; ++i) {
@@ -312,13 +313,15 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
         workers[i].udp_binding_cap = bpf2socks_limits_worker_quota(config->max_udp_bindings, i, worker_count);
         workers[i].udp_pending_budget = &udp_pending_budget;
         workers[i].udp_relay_registry = udp_relay_registry;
-        int mutex_result = pthread_mutex_init(&workers[i].stats_snapshot_mutex, NULL);
-        if (mutex_result != 0) {
-            errno = mutex_result;
-            bpf2socks_stop_request();
-            goto done;
+        if (want_stats) {
+            int mutex_result = pthread_mutex_init(&workers[i].stats_snapshot_mutex, NULL);
+            if (mutex_result != 0) {
+                errno = mutex_result;
+                bpf2socks_stop_request();
+                goto done;
+            }
+            workers[i].stats_snapshot_mutex_initialized = true;
         }
-        workers[i].stats_snapshot_mutex_initialized = true;
 
         workers[i].udp4_listener_fd = bind_udp4_listener(config);
         if (workers[i].udp4_listener_fd < 0) {
@@ -365,9 +368,9 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
         }
     }
 
-    if (config->debug_stats && pid_file_enabled(pid_path) &&
-        bpf2socks_bridge_stats_start(pid_path, workers, worker_count, &stats_thread) == 0) {
-        stats_started = true;
+    if (want_stats) {
+        stats_started = bpf2socks_bridge_stats_start(pid_path, workers, worker_count, &stats_thread) == 0;
+        if (!stats_started) destroy_worker_stats_snapshot_mutexes(workers, worker_count);
     }
 
     for (uint32_t i = 0; i < worker_count; ++i) {
@@ -414,7 +417,7 @@ done:
             if (threads[i].udp_result != 0) result = -1;
         }
     }
-    if (stats_started) pthread_join(stats_thread, NULL);
+    if (stats_started) bpf2socks_bridge_stats_finish(stats_thread);
     close_workers(workers, worker_count);
     destroy_worker_stats_snapshot_mutexes(workers, worker_count);
     free(threads);

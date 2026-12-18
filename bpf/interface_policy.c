@@ -6,6 +6,7 @@
 #include "bpf/syscall.h"
 #include "bpf2socks.h"
 #include "core/log.h"
+#include "core/socket_util.h"
 #include "core/util.h"
 
 #include <arpa/inet.h>
@@ -13,7 +14,6 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -33,6 +33,7 @@
  */
 #define BPF2SOCKS_INTERFACE_QUIET_MILLISECONDS 20
 #define BPF2SOCKS_INTERFACE_BATCH_WINDOW_MILLISECONDS 100
+#define INTERFACE_GROUPS (RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE)
 
 /* A growable set of fixed-size map keys. */
 struct key_set {
@@ -58,23 +59,6 @@ struct interface_policy_changes {
     bool links;
     bool routes;
 };
-
-static int open_route_netlink(uint32_t groups) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-
-    struct sockaddr_nl local;
-    memset(&local, 0, sizeof(local));
-    local.nl_family = AF_NETLINK;
-    local.nl_groups = groups;
-    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
 
 static bool nlmsg_ok_policy(const struct nlmsghdr *nh, int remaining) {
     return remaining >= (int)sizeof(struct nlmsghdr) &&
@@ -143,6 +127,7 @@ static int sync_map_keys(int map_fd, const struct key_set *desired) {
         memcpy(key, next, desired->key_size);
         cursor = key;
     }
+    if (errno != ENOENT) result = -1;
     for (size_t index = 0U; result == 0 && index < stale.count; ++index) {
         if (bpf2socks_bpf_map_delete(map_fd, stale.keys + index * stale.key_size) < 0 && errno != ENOENT) {
             result = -1;
@@ -285,7 +270,7 @@ static int dump_ignored_routes_family(
     const struct bpf2socks_interface_runtime *interfaces,
     int family,
     struct key_set *routes) {
-    int fd = open_route_netlink(0U);
+    int fd = bpf2socks_route_open(0U);
     if (fd < 0) return -1;
 
     struct {
@@ -415,15 +400,15 @@ static void note_interface_policy_message(
 }
 
 /*
- * Reads every queued netlink message. Returns 1 when the stop event fired,
- * -1 on a fatal socket error and 0 otherwise. A receive-buffer overflow
+ * Limit each drain so sustained input cannot starve stop or refresh.
+ * Return -1 on a fatal socket error and 0 otherwise. A receive-buffer overflow
  * (ENOBUFS) loses events, so it forces a full refresh.
  */
 static int drain_interface_policy_messages(
     const struct bpf2socks_interface_runtime *interfaces,
     struct interface_policy_changes *changes) {
     char buf[8192];
-    for (;;) {
+    for (unsigned int batch = 0; batch < 128U; ++batch) {
         ssize_t len = recv(interfaces->netlink_fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (len < 0 && errno == EINTR) continue;
         if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
@@ -440,69 +425,43 @@ static int drain_interface_policy_messages(
             note_interface_policy_message(interfaces, nh, changes);
         }
     }
+    return 0;
 }
 
-/* Waits for netlink input or stop: 1 readable, 0 timeout, -1 stop or error. */
-static int wait_interface_policy_input(const struct bpf2socks_interface_runtime *interfaces, int timeout_ms) {
+static int process_interface_changes(struct bpf2socks_interface_runtime *interfaces) {
+    if (bpf2socks_netlink_wait(interfaces->netlink_fd, interfaces->stop_fd, -1) < 0) return -1;
+    struct interface_policy_changes changes = {0};
+    if (drain_interface_policy_messages(interfaces, &changes) < 0) return -1;
+    if (!changes.links && !changes.routes) return 0;
+    uint64_t batch_end_ms = bpf2socks_now_ms() + BPF2SOCKS_INTERFACE_BATCH_WINDOW_MILLISECONDS;
     for (;;) {
-        struct pollfd pfds[2] = {
-            {
-                .fd = interfaces->netlink_fd,
-                .events = POLLIN,
-            },
-            {
-                .fd = interfaces->stop_fd,
-                .events = POLLIN,
-            },
-        };
-        int ready = poll(pfds, 2U, timeout_ms);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready < 0) return -1;
-        if (ready == 0) return 0;
-        if ((pfds[1].revents & POLLIN) != 0) return -1;
-        if ((pfds[0].revents & (POLLIN | POLLERR)) != 0) return 1;
-        return -1;
+        uint64_t now_ms = bpf2socks_now_ms();
+        if (now_ms == 0U || now_ms >= batch_end_ms) break;
+        uint64_t remaining_ms = batch_end_ms - now_ms;
+        int quiet_ms = remaining_ms < BPF2SOCKS_INTERFACE_QUIET_MILLISECONDS
+            ? (int)remaining_ms
+            : BPF2SOCKS_INTERFACE_QUIET_MILLISECONDS;
+        int waited = bpf2socks_netlink_wait(interfaces->netlink_fd, interfaces->stop_fd, quiet_ms);
+        if (waited == 0) break;
+        if (waited < 0 || drain_interface_policy_messages(interfaces, &changes) < 0) return -1;
     }
-}
-
-static void apply_interface_policy_changes(
-    struct bpf2socks_interface_runtime *interfaces,
-    const struct interface_policy_changes *changes) {
-    if (changes->links) {
-        if (refresh_interface_policy(interfaces) < 0) {
-            bpf2socks_log("failed to refresh ignored interface policy: errno=%d", errno);
-        }
-    } else if (changes->routes) {
-        if (dump_ignored_routes(interfaces) < 0) {
-            bpf2socks_log("failed to refresh ignored interface routes: errno=%d", errno);
-        }
-    }
+    return changes.links ? refresh_interface_policy(interfaces) : dump_ignored_routes(interfaces);
 }
 
 static void *interface_policy_thread(void *arg) {
     struct bpf2socks_interface_runtime *interfaces = arg;
+    int delay_ms = 250;
     while (!atomic_load_explicit(&interfaces->stop_requested, memory_order_acquire)) {
-        if (wait_interface_policy_input(interfaces, -1) <= 0) break;
-        struct interface_policy_changes changes = {0};
-        if (drain_interface_policy_messages(interfaces, &changes) < 0) break;
-        uint64_t batch_end_ms = bpf2socks_now_ms() + BPF2SOCKS_INTERFACE_BATCH_WINDOW_MILLISECONDS;
-        bool stopping = false;
-        for (;;) {
-            uint64_t now_ms = bpf2socks_now_ms();
-            if (now_ms >= batch_end_ms) break;
-            uint64_t remaining_ms = batch_end_ms - now_ms;
-            int quiet_ms = remaining_ms < BPF2SOCKS_INTERFACE_QUIET_MILLISECONDS
-                ? (int)remaining_ms
-                : BPF2SOCKS_INTERFACE_QUIET_MILLISECONDS;
-            int waited = wait_interface_policy_input(interfaces, quiet_ms);
-            if (waited == 0) break;
-            if (waited < 0 || drain_interface_policy_messages(interfaces, &changes) < 0) {
-                stopping = true;
-                break;
-            }
+        if (process_interface_changes(interfaces) == 0) {
+            delay_ms = 250;
+            continue;
         }
-        if (stopping) break;
-        apply_interface_policy_changes(interfaces, &changes);
+        if (atomic_load_explicit(&interfaces->stop_requested, memory_order_acquire)) break;
+        bpf2socks_log("interface monitor interrupted, reloading policy after resubscription");
+        do {
+            if (bpf2socks_route_resubscribe(&interfaces->netlink_fd, interfaces->stop_fd,
+                    INTERFACE_GROUPS, &delay_ms) < 0) return NULL;
+        } while (refresh_interface_policy(interfaces) < 0);
     }
     return NULL;
 }
@@ -531,7 +490,7 @@ int bpf2socks_interface_policy_start(
     interfaces->bpf_runtime = runtime;
     key_set_init(&interfaces->ignored_ifindices, sizeof(uint32_t));
 
-    interfaces->netlink_fd = open_route_netlink(RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE);
+    interfaces->netlink_fd = bpf2socks_route_open(INTERFACE_GROUPS);
     if (interfaces->netlink_fd < 0) {
         int saved = errno;
         free(interfaces);

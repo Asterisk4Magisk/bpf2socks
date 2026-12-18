@@ -26,7 +26,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
-#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -45,7 +44,6 @@
  * stay queued until splicing begins, so only errors and full hangups matter.
  */
 #define BPF2SOCKS_TCP_HANDSHAKE_CLIENT_EVENTS (EPOLLERR | EPOLLHUP)
-#define BPF2SOCKS_TCP_STATS_PUBLISH_MILLISECONDS 250U
 
 enum tcp_stage {
     TCP_STAGE_CONNECTING,
@@ -62,6 +60,11 @@ enum tcp_side {
 };
 
 struct tcp_connection;
+
+struct tcp_queue {
+    struct tcp_connection *head;
+    struct tcp_connection *tail;
+};
 
 /* Empty relay pipes kept per worker so new relays skip pipe2/F_SETPIPE_SZ. */
 struct tcp_pipe_pool {
@@ -108,9 +111,9 @@ struct tcp_connection {
     uint8_t response[BPF2SOCKS_TCP_RESPONSE_CAP];
     size_t response_length;
     size_t response_expected;
-    uint64_t created_at_ms;
-    uint64_t last_activity_ms;
-    bool active_linked;
+    uint64_t deadline_ms;
+    struct tcp_queue *queue;
+    bool relay_progress;
     struct tcp_connection *active_prev;
     struct tcp_connection *active_next;
     struct tcp_connection *next;
@@ -121,24 +124,18 @@ struct tcp_worker_state {
     struct bpf2socks_bridge_worker *worker;
     struct tcp_fd_ref listener4_ref;
     struct tcp_fd_ref listener6_ref;
-    struct tcp_connection *active;
+    struct tcp_queue handshakes;
+    struct tcp_queue relays;
     struct tcp_connection *closed;
     struct tcp_pipe_pool pipe_pool;
-    /* Earliest connect/idle deadline; activity only moves deadlines later. */
-    uint64_t next_deadline_ms;
     uint64_t next_stats_publish_ms;
     uint64_t listeners_resume_ms;
     int spare_fd;
     bool listeners_paused;
+    int listener_error;
 };
 
 static void release_tcp_session(struct tcp_connection *connection);
-
-static void connection_touch(struct tcp_connection *connection) {
-    if (connection == NULL) return;
-    uint64_t now_ms = bpf2socks_now_ms();
-    if (now_ms != 0U) connection->last_activity_ms = now_ms;
-}
 
 static int fill_tcp_token_key(
     int client_fd,
@@ -234,27 +231,27 @@ static int lookup_tcp_original_from_socket(
     return bpf2socks_original_dst_from_sockaddr(&local, config, BPF2SOCKS_PROTO_TCP, original);
 }
 
-/* Live connections form an intrusive doubly linked list; removal never scans. */
-static void active_add(struct tcp_worker_state *state, struct tcp_connection *connection) {
-    if (connection->active_linked) return;
-    connection->active_prev = NULL;
-    connection->active_next = state->active;
-    if (state->active != NULL) state->active->active_prev = connection;
-    state->active = connection;
-    connection->active_linked = true;
+/* Each phase has one timeout, so creation/activity order is also expiry order.
+ * Reuse the active links for both queues, including relays without a timer. */
+static void active_remove(struct tcp_connection *connection) {
+    struct tcp_queue *queue = connection->queue;
+    if (connection->active_prev) connection->active_prev->active_next = connection->active_next;
+    else queue->head = connection->active_next;
+    if (connection->active_next) connection->active_next->active_prev = connection->active_prev;
+    else queue->tail = connection->active_prev;
+    connection->queue = NULL;
 }
 
-static void active_remove(struct tcp_worker_state *state, struct tcp_connection *connection) {
-    if (!connection->active_linked) return;
-    if (connection->active_prev != NULL) {
-        connection->active_prev->active_next = connection->active_next;
-    } else {
-        state->active = connection->active_next;
-    }
-    if (connection->active_next != NULL) connection->active_next->active_prev = connection->active_prev;
-    connection->active_prev = NULL;
+static void active_append(struct tcp_queue *queue, struct tcp_connection *connection, uint32_t timeout_ms) {
+    connection->deadline_ms = timeout_ms ? bpf2socks_now_ms() + timeout_ms : BPF2SOCKS_NO_DEADLINE;
+    if (connection == queue->tail) return;
+    if (connection->queue != NULL) active_remove(connection);
+    connection->queue = queue;
+    connection->active_prev = queue->tail;
     connection->active_next = NULL;
-    connection->active_linked = false;
+    if (queue->tail) queue->tail->active_next = connection;
+    else queue->head = connection;
+    queue->tail = connection;
 }
 
 static void closed_add(struct tcp_worker_state *state, struct tcp_connection *connection) {
@@ -369,7 +366,7 @@ static void close_connection(struct tcp_worker_state *state, struct tcp_connecti
     connection->closing = true;
     connection->client_ref.connection = NULL;
     connection->upstream_ref.connection = NULL;
-    active_remove(state, connection);
+    active_remove(connection);
     release_tcp_session(connection);
     if (connection->client_fd >= 0) {
         (void)epoll_ctl(state->worker->epoll_fd, EPOLL_CTL_DEL, connection->client_fd, NULL);
@@ -395,75 +392,26 @@ static void reset_connection(
 }
 
 static void close_all_active(struct tcp_worker_state *state) {
-    while (state->active != NULL) {
-        close_connection(state, state->active);
-    }
+    while (state->handshakes.head) close_connection(state, state->handshakes.head);
+    while (state->relays.head) close_connection(state, state->relays.head);
     free_closed_connections(state);
 }
 
-static uint64_t connection_deadline(
-    const struct bpf2socks_runtime_config *config,
-    const struct tcp_connection *connection) {
-    if (connection->stage != TCP_STAGE_RELAY) {
-        if (connection->created_at_ms == 0U || config->connect_timeout_milliseconds == 0U) {
-            return BPF2SOCKS_NO_DEADLINE;
-        }
-        return connection->created_at_ms + config->connect_timeout_milliseconds;
-    }
-    if (connection->last_activity_ms == 0U || config->tcp_idle_timeout_milliseconds == 0U) {
-        return BPF2SOCKS_NO_DEADLINE;
-    }
-    return connection->last_activity_ms + config->tcp_idle_timeout_milliseconds;
+static uint64_t tcp_next_deadline(const struct tcp_worker_state *state) {
+    uint64_t next = state->listeners_paused ? state->listeners_resume_ms : BPF2SOCKS_NO_DEADLINE;
+    if (state->handshakes.head) bpf2socks_deadline_note(&next, state->handshakes.head->deadline_ms);
+    if (state->relays.head) bpf2socks_deadline_note(&next, state->relays.head->deadline_ms);
+    return next;
 }
 
-static void note_connection_deadline(struct tcp_worker_state *state, const struct tcp_connection *connection) {
-    if (connection == NULL || connection->closing) return;
-    bpf2socks_deadline_note(&state->next_deadline_ms, connection_deadline(state->worker->config, connection));
-}
-
-/* Scans only when the earliest deadline is due, then recomputes it. */
 static void expire_tcp_connections(struct tcp_worker_state *state, uint64_t now_ms) {
-    if (state == NULL || state->worker == NULL || state->worker->config == NULL) return;
-    if (now_ms == 0U || now_ms < state->next_deadline_ms) return;
-    state->next_deadline_ms = BPF2SOCKS_NO_DEADLINE;
-    const struct bpf2socks_runtime_config *config = state->worker->config;
-    for (struct tcp_connection *connection = state->active; connection != NULL;) {
-        struct tcp_connection *next = connection->active_next;
-        bool relay_established = connection->stage == TCP_STAGE_RELAY;
-        if (bpf2socks_deadline_tcp_expired(
-                now_ms,
-                connection->created_at_ms,
-                connection->last_activity_ms,
-                relay_established,
-                config->connect_timeout_milliseconds,
-                config->tcp_idle_timeout_milliseconds)) {
-            if (relay_established) {
-                ++state->worker->tcp_stats.tcp_idle_timeouts;
-                close_connection(state, connection);
-            } else {
-                /* The upstream never became usable: fail the client's connection. */
-                ++state->worker->tcp_stats.tcp_connect_timeouts;
-                reset_connection(state, connection, TCP_SIDE_UPSTREAM);
-            }
-        } else {
-            note_connection_deadline(state, connection);
-        }
-        connection = next;
+    while (state->handshakes.head && state->handshakes.head->deadline_ms <= now_ms) {
+        ++state->worker->tcp_stats.tcp_connect_timeouts;
+        reset_connection(state, state->handshakes.head, TCP_SIDE_UPSTREAM);
     }
-}
-
-static void publish_tcp_stats_if_due(struct tcp_worker_state *state, uint64_t now_ms, bool force) {
-    if (state == NULL || state->worker == NULL || state->worker->config == NULL ||
-        !state->worker->config->debug_stats) {
-        return;
-    }
-    if (!force && (now_ms == 0U ||
-            (state->next_stats_publish_ms != 0U && now_ms < state->next_stats_publish_ms))) {
-        return;
-    }
-    bpf2socks_bridge_publish_tcp_stats(state->worker);
-    if (now_ms != 0U) {
-        state->next_stats_publish_ms = now_ms + BPF2SOCKS_TCP_STATS_PUBLISH_MILLISECONDS;
+    while (state->relays.head && state->relays.head->deadline_ms <= now_ms) {
+        ++state->worker->tcp_stats.tcp_idle_timeouts;
+        close_connection(state, state->relays.head);
     }
 }
 
@@ -554,17 +502,8 @@ static int connect_nonblocking_addr(
     return -1;
 }
 
-static int add_fd(struct tcp_worker_state *state, int fd, struct tcp_fd_ref *ref, uint32_t events) {
-    struct epoll_event event;
-    memset(&event, 0, sizeof(event));
-    event.events = events;
-    event.data.ptr = ref;
-    if (epoll_ctl(state->worker->epoll_fd, EPOLL_CTL_ADD, fd, &event) != 0) return -1;
-    ref->events = events;
-    return 0;
-}
-
-static int mod_fd(struct tcp_worker_state *state, int fd, struct tcp_fd_ref *ref, uint32_t events) {
+static int set_fd_events(struct tcp_worker_state *state, struct tcp_fd_ref *ref, uint32_t events) {
+    int fd = ref->fd;
     if (ref->events == events) return 0;
     if (events == 0U) {
         if (epoll_ctl(state->worker->epoll_fd, EPOLL_CTL_DEL, fd, NULL) != 0) return -1;
@@ -585,27 +524,23 @@ static int open_spare_fd(void) {
     return open("/dev/null", O_RDONLY | O_CLOEXEC);
 }
 
-static void pause_tcp_listeners(struct tcp_worker_state *state) {
-    if (state == NULL || state->listeners_paused) return;
-    bool paused = true;
-    if (state->listener4_ref.events != 0U &&
-        mod_fd(state, state->listener4_ref.fd, &state->listener4_ref, 0U) != 0) {
-        paused = false;
+static int set_listener_events(struct tcp_worker_state *state, uint32_t events) {
+    if (set_fd_events(state, &state->listener4_ref, events) != 0 ||
+        (state->listener6_ref.fd >= 0 && set_fd_events(state, &state->listener6_ref, events) != 0)) {
+        state->listener_error = errno;
+        return -1;
     }
-    if (state->listener6_ref.fd >= 0 && state->listener6_ref.events != 0U &&
-        mod_fd(state, state->listener6_ref.fd, &state->listener6_ref, 0U) != 0) {
-        paused = false;
-    }
-    if (!paused) return;
-    state->listeners_paused = true;
-    uint64_t now_ms = bpf2socks_now_ms();
-    state->listeners_resume_ms = now_ms + BPF2SOCKS_TCP_FD_BACKOFF_MILLISECONDS;
+    return 0;
 }
 
-static void resume_tcp_listeners_if_due(struct tcp_worker_state *state) {
-    if (state == NULL || !state->listeners_paused) return;
-    uint64_t now_ms = bpf2socks_now_ms();
-    if (now_ms == 0U || now_ms < state->listeners_resume_ms) return;
+static void pause_tcp_listeners(struct tcp_worker_state *state) {
+    if (state->listeners_paused || set_listener_events(state, 0U) != 0) return;
+    state->listeners_paused = true;
+    state->listeners_resume_ms = bpf2socks_now_ms() + BPF2SOCKS_TCP_FD_BACKOFF_MILLISECONDS;
+}
+
+static void resume_tcp_listeners_if_due(struct tcp_worker_state *state, uint64_t now_ms) {
+    if (!state->listeners_paused || now_ms < state->listeners_resume_ms) return;
     if (state->spare_fd < 0) {
         state->spare_fd = open_spare_fd();
         if (state->spare_fd < 0) {
@@ -613,21 +548,7 @@ static void resume_tcp_listeners_if_due(struct tcp_worker_state *state) {
             return;
         }
     }
-    bool resumed = true;
-    if (state->listener4_ref.events == 0U &&
-        mod_fd(state, state->listener4_ref.fd, &state->listener4_ref, EPOLLIN) != 0) {
-        resumed = false;
-    }
-    if (state->listener6_ref.fd >= 0 && state->listener6_ref.events == 0U &&
-        mod_fd(state, state->listener6_ref.fd, &state->listener6_ref, EPOLLIN) != 0) {
-        resumed = false;
-    }
-    if (resumed) {
-        state->listeners_paused = false;
-        state->listeners_resume_ms = 0U;
-    } else {
-        state->listeners_resume_ms = now_ms + BPF2SOCKS_TCP_FD_BACKOFF_MILLISECONDS;
-    }
+    if (set_listener_events(state, EPOLLIN) == 0) state->listeners_paused = false;
 }
 
 static void handle_accept_fd_exhaustion(struct tcp_worker_state *state, int listener_fd) {
@@ -669,11 +590,6 @@ static bool splice_pipe_wants_input(const struct tcp_splice_pipe *pipe_state) {
     return !pipe_state->input_eof && !pipe_state->input_paused;
 }
 
-static bool socket_has_unread_bytes(int fd) {
-    int pending = 0;
-    return ioctl(fd, FIONREAD, &pending) == 0 && pending > 0;
-}
-
 static uint32_t client_events(const struct tcp_connection *connection) {
     uint32_t events = BPF2SOCKS_TCP_HANDSHAKE_CLIENT_EVENTS;
     if (connection->stage == TCP_STAGE_RELAY) {
@@ -703,10 +619,20 @@ static uint32_t upstream_events(const struct tcp_connection *connection) {
     return events;
 }
 
-static void update_connection_events(struct tcp_worker_state *state, struct tcp_connection *connection) {
-    if (connection == NULL || connection->closing) return;
-    (void)mod_fd(state, connection->client_fd, &connection->client_ref, client_events(connection));
-    (void)mod_fd(state, connection->upstream_fd, &connection->upstream_ref, upstream_events(connection));
+static int update_connection_events(struct tcp_worker_state *state, struct tcp_connection *connection) {
+    // A synchronous connect and metadata write can reach RELAY before
+    // the first epoll event. Enqueue before registration so close can unlink.
+    if (connection->stage == TCP_STAGE_RELAY) {
+        uint32_t idle = state->worker->config->tcp_idle_timeout_milliseconds;
+        if (connection->queue != &state->relays || (idle && connection->relay_progress)) {
+            active_append(&state->relays, connection, idle);
+            connection->relay_progress = false;
+        }
+    } else if (!connection->queue) {
+        active_append(&state->handshakes, connection, state->worker->config->connect_timeout_milliseconds);
+    }
+    if (set_fd_events(state, &connection->client_ref, client_events(connection)) != 0) return -1;
+    return set_fd_events(state, &connection->upstream_ref, upstream_events(connection));
 }
 
 static int start_handshake(struct tcp_connection *connection) {
@@ -752,7 +678,6 @@ static int flush_handshake(struct tcp_connection *connection) {
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         if (sent <= 0) return -1;
         connection->handshake_offset += (size_t)sent;
-        connection_touch(connection);
     }
     connection->response_length = 0U;
     if (connection->worker->config->flow_metadata_token[0]) {
@@ -785,7 +710,6 @@ static int read_pipelined_replies(struct tcp_connection *connection) {
         if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
         if (received <= 0) return -1;
         connection->response_length += (size_t)received;
-        connection_touch(connection);
 
         const uint8_t *response = connection->response;
         size_t length = connection->response_length;
@@ -842,8 +766,6 @@ static struct tcp_connection *create_connection(struct tcp_worker_state *state, 
     init_splice_pipe(&connection->upstream_to_client);
     connection->worker = state->worker;
     connection->pipe_pool = &state->pipe_pool;
-    connection->created_at_ms = bpf2socks_now_ms();
-    connection->last_activity_ms = connection->created_at_ms;
     connection->client_ref.connection = connection;
     connection->client_ref.side = TCP_SIDE_CLIENT;
     connection->client_ref.fd = client_fd;
@@ -897,7 +819,8 @@ static int client_original_dst(int client_fd, const struct sockaddr_storage *pee
 }
 
 static void accept_ready_clients(struct tcp_worker_state *state, int listener_fd) {
-    while (!bpf2socks_stop_requested()) {
+    /* Bound a burst so established streams and deadlines still get serviced. */
+    for (unsigned accepted = 0U; accepted < BPF2SOCKS_TCP_EVENTS && !bpf2socks_stop_requested(); ++accepted) {
         struct sockaddr_storage peer;
         socklen_t peer_len = sizeof(peer);
         memset(&peer, 0, sizeof(peer));
@@ -914,6 +837,7 @@ static void accept_ready_clients(struct tcp_worker_state *state, int listener_fd
                 return;
             }
             BPF2SOCKS_LOG_THROTTLED("accept4 failed: errno=%d", errno);
+            if (errno != ECONNABORTED) pause_tcp_listeners(state);
             return;
         }
         ++state->worker->tcp_stats.tcp_accepts;
@@ -949,10 +873,7 @@ static void accept_ready_clients(struct tcp_worker_state *state, int listener_fd
         }
         connection->session_reserved = true;
 
-        active_add(state, connection);
-        note_connection_deadline(state, connection);
-        if (add_fd(state, connection->client_fd, &connection->client_ref, client_events(connection)) != 0 ||
-            add_fd(state, connection->upstream_fd, &connection->upstream_ref, upstream_events(connection)) != 0) {
+        if (update_connection_events(state, connection) != 0) {
             int saved = errno;
             close_connection(state, connection);
             if (saved == EMFILE || saved == ENFILE) {
@@ -974,16 +895,15 @@ static int shutdown_splice_target(int target_fd, struct tcp_splice_pipe *pipe_st
 
 /*
  * Epoll is level-triggered, so a short splice ends the pass: any data left
- * behind reports EPOLLIN again. Only an EAGAIN with bytes already queued can
- * mean a full pipe, and only then is FIONREAD needed to decide whether to
- * pause input.
+ * behind reports EPOLLIN again. On EAGAIN with queued data, stop reading
+ * until the next successful write frees pipe space. This also covers FIN
+ * behind a full pipe, where FIONREAD would report zero.
  */
 static int splice_socket_to_pipe(
     struct tcp_connection *connection,
     int source_fd,
     struct tcp_splice_pipe *pipe_state) {
     if (pipe_state->input_eof) return 0;
-    bool moved_data = false;
     while (true) {
         ssize_t moved = splice(
             source_fd,
@@ -994,25 +914,17 @@ static int splice_socket_to_pipe(
             SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
         if (moved > 0) {
             pipe_state->queued += (size_t)moved;
-            moved_data = true;
-            if ((size_t)moved < pipe_state->capacity) {
-                connection_touch(connection);
-                return 0;
-            }
+            connection->relay_progress = true;
+            if ((size_t)moved < pipe_state->capacity) return 0;
             continue;
         }
         if (moved == 0) {
-            if (moved_data) connection_touch(connection);
             pipe_state->input_eof = true;
             return 0;
         }
         if (errno == EINTR) continue;
-        if (moved_data) connection_touch(connection);
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            /* EAGAIN with unread socket data means the pipe is full. */
-            if (pipe_state->queued > 0U && socket_has_unread_bytes(source_fd)) {
-                pipe_state->input_paused = true;
-            }
+            if (pipe_state->queued > 0U) pipe_state->input_paused = true;
             return 0;
         }
         return -1;
@@ -1024,7 +936,6 @@ static int splice_pipe_to_socket(
     int target_fd,
     struct tcp_splice_pipe *pipe_state,
     uint64_t *bytes_out) {
-    bool moved_data = false;
     while (pipe_state->queued > 0U) {
         size_t chunk = pipe_state->queued;
         if (chunk > pipe_state->capacity) chunk = pipe_state->capacity;
@@ -1039,19 +950,16 @@ static int splice_pipe_to_socket(
             pipe_state->queued -= (size_t)moved;
             pipe_state->input_paused = false;
             if (bytes_out != NULL) *bytes_out += (uint64_t)moved;
-            moved_data = true;
+            connection->relay_progress = true;
             continue;
         }
         if (moved == 0) {
-            if (moved_data) connection_touch(connection);
             return -1;
         }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        if (moved_data) connection_touch(connection);
         return -1;
     }
-    if (moved_data) connection_touch(connection);
     return shutdown_splice_target(target_fd, pipe_state);
 }
 
@@ -1146,13 +1054,13 @@ static void handle_splice_relay(
     }
 
     if (side == TCP_SIDE_CLIENT) {
-        if ((events & EPOLLIN) != 0 &&
+        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 &&
             splice_socket_to_pipe(connection, connection->client_fd, &connection->client_to_upstream) < 0) {
             reset_connection(state, connection, TCP_SIDE_CLIENT);
             return;
         }
     } else if (side == TCP_SIDE_UPSTREAM) {
-        if ((events & EPOLLIN) != 0 &&
+        if ((events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP)) != 0 &&
             splice_socket_to_pipe(connection, connection->upstream_fd, &connection->upstream_to_client) < 0) {
             reset_connection(state, connection, TCP_SIDE_UPSTREAM);
             return;
@@ -1172,7 +1080,8 @@ static void handle_splice_relay(
 static void handle_connection_event(struct tcp_worker_state *state, struct tcp_fd_ref *ref, uint32_t events) {
     if (ref == NULL) return;
     if (ref->side == TCP_SIDE_LISTENER) {
-        if (!state->listeners_paused && (events & EPOLLIN) != 0) accept_ready_clients(state, ref->fd);
+        if (events & (EPOLLHUP | EPOLLERR)) state->listener_error = EIO;
+        else if (!state->listeners_paused && (events & EPOLLIN)) accept_ready_clients(state, ref->fd);
         return;
     }
     if (ref->connection == NULL) return;
@@ -1184,8 +1093,10 @@ static void handle_connection_event(struct tcp_worker_state *state, struct tcp_f
     } else {
         handle_upstream_handshake(state, connection, events);
     }
-    update_connection_events(state, connection);
-    note_connection_deadline(state, connection);
+    if (connection->closing) return;
+    if (update_connection_events(state, connection) != 0) {
+        close_connection(state, connection);
+    }
 }
 
 int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker) {
@@ -1214,23 +1125,12 @@ int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker) {
     state.listener6_ref.side = TCP_SIDE_LISTENER;
     state.listener6_ref.fd = worker->tcp6_listener_fd;
     state.spare_fd = -1;
-    state.next_deadline_ms = BPF2SOCKS_NO_DEADLINE;
 
-    if (add_fd(&state, worker->tcp4_listener_fd, &state.listener4_ref, EPOLLIN) != 0) {
-        int saved = errno;
+    if (set_listener_events(&state, EPOLLIN) != 0) {
         close(epoll_fd);
         worker->epoll_fd = -1;
-        errno = saved;
+        errno = state.listener_error;
         return -1;
-    }
-    if (worker->tcp6_listener_fd >= 0) {
-        if (add_fd(&state, worker->tcp6_listener_fd, &state.listener6_ref, EPOLLIN) != 0) {
-            int saved = errno;
-            close(epoll_fd);
-            worker->epoll_fd = -1;
-            errno = saved;
-            return -1;
-        }
     }
     state.spare_fd = open_spare_fd();
     if (state.spare_fd < 0) {
@@ -1245,12 +1145,9 @@ int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker) {
     int wait_errno = 0;
     struct epoll_event events[BPF2SOCKS_TCP_EVENTS];
     while (!bpf2socks_stop_requested()) {
-        resume_tcp_listeners_if_due(&state);
-        int timeout = bpf2socks_deadline_tcp_wait_timeout(
-            state.listeners_paused,
-            state.next_deadline_ms,
-            bpf2socks_now_ms(),
-            worker->config->debug_stats);
+        uint64_t next = tcp_next_deadline(&state);
+        uint64_t now_ms = next == BPF2SOCKS_NO_DEADLINE ? 0U : bpf2socks_now_ms();
+        int timeout = bpf2socks_deadline_wait_timeout(next, now_ms, worker->stats_snapshot_mutex_initialized);
         int ready = epoll_wait(epoll_fd, events, BPF2SOCKS_TCP_EVENTS, timeout);
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) {
@@ -1262,16 +1159,23 @@ int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker) {
         for (int i = 0; i < ready; ++i) {
             handle_connection_event(&state, events[i].data.ptr, events[i].events);
         }
-        uint64_t now_ms = bpf2socks_now_ms();
-        resume_tcp_listeners_if_due(&state);
-        expire_tcp_connections(&state, now_ms);
-        publish_tcp_stats_if_due(&state, now_ms, false);
+        if (tcp_next_deadline(&state) != BPF2SOCKS_NO_DEADLINE || worker->stats_snapshot_mutex_initialized) {
+            now_ms = bpf2socks_now_ms();
+            expire_tcp_connections(&state, now_ms);
+            bpf2socks_bridge_publish_stats(worker, false, now_ms, &state.next_stats_publish_ms);
+        }
         free_closed_connections(&state);
+        resume_tcp_listeners_if_due(&state, now_ms);
+        if (state.listener_error != 0) {
+            result = -1;
+            wait_errno = state.listener_error;
+            break;
+        }
     }
 
     close_all_active(&state);
     close_pipe_pool(&state.pipe_pool);
-    publish_tcp_stats_if_due(&state, bpf2socks_now_ms(), true);
+    bpf2socks_bridge_publish_stats(worker, false, 0U, NULL);
     bpf2socks_close_fd(&state.spare_fd);
     close(epoll_fd);
     worker->epoll_fd = -1;

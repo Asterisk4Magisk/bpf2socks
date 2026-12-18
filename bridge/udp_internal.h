@@ -19,6 +19,8 @@
 #include <sys/epoll.h>
 #include <sys/socket.h>
 
+struct mmsghdr;
+
 struct bpf2socks_udp_reply_binding {
     bool used;
     struct bpf2socks_sockaddr original_dst;
@@ -74,7 +76,7 @@ struct bpf2socks_udp_client_session {
     uint16_t relay_port;
     bool relay_port_claimed;
     uint8_t associate_retries;
-    /* When to re-check a closed client still receiving replies; 0 means not pending. */
+    /* 0: no check. NO_DEADLINE: resume the check when downlink drains. */
     uint64_t release_retry_ms;
     uint8_t associate_write_buf[32];
     size_t associate_write_len;
@@ -110,7 +112,6 @@ struct bpf2socks_udp_client_session {
 #define BPF2SOCKS_DNS_MAX_TRANSACTIONS_PER_WORKER 8192U
 #define BPF2SOCKS_DNS_CHANNEL_REBUILD_DELAY_MILLISECONDS 1000ULL
 #define BPF2SOCKS_DNS_MAX_EXPIRE_PER_LOOP 64U
-#define BPF2SOCKS_UDP_STATS_PUBLISH_MILLISECONDS 250U
 /* Bound of the stack arrays that hold one recvmmsg/sendmmsg batch. */
 #define BPF2SOCKS_UDP_MAX_BATCH 64U
 
@@ -218,6 +219,9 @@ struct bpf2socks_udp_downlink_packet {
 
 struct bpf2socks_udp_downlink_channel {
     struct bpf2socks_udp_downlink_channel *next;
+    struct bpf2socks_udp_downlink_channel *retry_next;
+    uint64_t retry_ms;
+    uint32_t retry_delay_ms;
     struct bpf2socks_udp_fd_ref ref;
     struct bpf2socks_udp_downlink_queue queue;
     struct bpf2socks_udp_reply_binding *source_binding;
@@ -264,6 +268,7 @@ struct bpf2socks_udp_state {
     struct bpf2socks_udp_reply_binding *binding_lru_tail;
     struct bpf2socks_udp_binding_index binding_index;
     struct bpf2socks_udp_downlink_channel *retired_downlink_channels;
+    struct bpf2socks_udp_downlink_channel *downlink_retries;
     struct bpf2socks_udp_fd_ref listener4_ref;
     struct bpf2socks_udp_fd_ref listener6_ref;
     struct bpf2socks_udp_fd_ref budget_wake_ref;
@@ -294,6 +299,7 @@ struct bpf2socks_udp_state {
     struct bpf2socks_udp_relay_registry *relay_registry;
     /* Kernel notifications of destroyed UDP sockets (sock_diag multicast). */
     int destroy_events_fd;
+    int release_error;
     /* Ports whose local clients may be gone, consumed by release_flagged_sessions. */
     uint8_t *released_ports;
     /* Earliest release_retry_ms of any session; NO_DEADLINE when none. */
@@ -363,6 +369,7 @@ int bpf2socks_udp_downlink_queue_packet(
     bool use_pktinfo,
     bool raw);
 void bpf2socks_udp_downlink_batch_init(struct bpf2socks_udp_downlink_batch *batch);
+void bpf2socks_udp_downlink_rearm_due(struct bpf2socks_udp_state *state, uint64_t now_ms);
 int bpf2socks_udp_downlink_flush_channel(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
@@ -454,8 +461,9 @@ void bpf2socks_udp_session_expire_handshakes(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     uint64_t now_ms);
-void bpf2socks_udp_session_expire_idle(struct bpf2socks_udp_state *state);
-void bpf2socks_udp_binding_expire_idle(struct bpf2socks_udp_state *state, struct bpf2socks_bridge_worker *worker);
+void bpf2socks_udp_session_expire_idle(struct bpf2socks_udp_state *state, uint64_t now_ms);
+void bpf2socks_udp_binding_expire_idle(struct bpf2socks_udp_state *state,
+    struct bpf2socks_bridge_worker *worker, uint64_t now_ms);
 
 /* bridge/udp_associate.c */
 int bpf2socks_udp_flow_open(struct bpf2socks_udp_state *state,
@@ -544,7 +552,7 @@ void bpf2socks_udp_dns_handle_upstream(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     struct bpf2socks_udp_dns_channel *channel,
-    uint8_t *upstream_packets);
+    struct mmsghdr *upstream);
 
 /* bridge/udp_release.c */
 void bpf2socks_udp_release_handle_events(

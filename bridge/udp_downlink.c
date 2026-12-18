@@ -445,37 +445,30 @@ int bpf2socks_udp_downlink_set_paused(
         return -1;
     }
     session->downlink_paused = paused;
+    if (!paused && session->release_retry_ms == BPF2SOCKS_NO_DEADLINE) {
+        session->release_retry_ms = bpf2socks_now_ms();
+        bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
+    }
     return 0;
 }
 
 void bpf2socks_udp_downlink_resume_budget_waiters(struct bpf2socks_udp_state *state) {
-    // Resume DNS channels first — they are not tracked by the session waiter
-    // tracker, so the early return below would skip them if no client session
-    // is waiting at the same time.
-    if (state != NULL && state->pending_budget != NULL) {
-        const size_t slot_bytes = bpf2socks_udp_downlink_max_allocation();
-        const size_t cap_bytes = state->pending_budget->cap_bytes;
-        const size_t used_bytes = bpf2socks_udp_budget_used(state->pending_budget);
-        if (cap_bytes >= slot_bytes && used_bytes <= cap_bytes - slot_bytes) {
-            for (uint32_t i = 0U; i < BPF2SOCKS_DNS_CHANNELS_PER_WORKER; ++i) {
-                struct bpf2socks_udp_dns_channel *channel = &state->dns_channels[i];
-                if (!channel->relay_paused || channel->udp_fd < 0) continue;
-                if (bpf2socks_udp_epoll_modify(
-                        state, channel->udp_fd, &channel->relay_ref, EPOLLIN) < 0) {
-                    continue;
-                }
-                channel->relay_paused = false;
-            }
+    if (state == NULL || state->pending_budget == NULL) return;
+    size_t slot_bytes = bpf2socks_udp_downlink_max_allocation();
+    size_t cap_bytes = state->pending_budget->cap_bytes;
+    if (cap_bytes < slot_bytes || bpf2socks_udp_budget_used(state->pending_budget) > cap_bytes - slot_bytes) return;
+
+    // DNS channels are independent of the session waiter tracker.
+    for (uint32_t i = 0U; i < BPF2SOCKS_DNS_CHANNELS_PER_WORKER; ++i) {
+        struct bpf2socks_udp_dns_channel *channel = &state->dns_channels[i];
+        if (!channel->relay_paused || channel->udp_fd < 0) continue;
+        if (bpf2socks_udp_epoll_modify(state, channel->udp_fd, &channel->relay_ref, EPOLLIN) < 0) {
+            bpf2socks_udp_dns_close_channel(state, channel, bpf2socks_now_ms());
+        } else {
+            channel->relay_paused = false;
         }
     }
-    if (state == NULL || state->pending_budget == NULL ||
-        !bpf2socks_udp_downlink_waiter_tracker_has_waiters(&state->downlink_budget_waiters)) {
-        return;
-    }
-    const size_t slot_bytes = bpf2socks_udp_downlink_max_allocation();
-    const size_t cap_bytes = state->pending_budget->cap_bytes;
-    const size_t used_bytes = bpf2socks_udp_budget_used(state->pending_budget);
-    if (cap_bytes < slot_bytes || used_bytes > cap_bytes - slot_bytes) return;
+    if (!bpf2socks_udp_downlink_waiter_tracker_has_waiters(&state->downlink_budget_waiters)) return;
     for (size_t i = 0U; i < state->session_cap; ++i) {
         struct bpf2socks_udp_client_session *session = &state->sessions[i];
         if (!session->used || !session->downlink_waiting_budget ||
@@ -486,6 +479,8 @@ void bpf2socks_udp_downlink_resume_budget_waiters(struct bpf2socks_udp_state *st
             bpf2socks_udp_downlink_waiter_tracker_mark_ready(
                 &state->downlink_budget_waiters,
                 &session->downlink_waiting_budget);
+        } else {
+            bpf2socks_udp_session_drop(state, session);
         }
     }
 }
@@ -505,12 +500,43 @@ static void unlink_downlink_channel(
     }
 }
 
+/*
+ * A writable UDP socket may still return ENOBUFS. Keep the one-shot watch
+ * disabled until a retry is due instead of waking on the same EPOLLOUT.
+ */
+static void defer_downlink(struct bpf2socks_udp_state *state, struct bpf2socks_udp_downlink_channel *channel) {
+    if (channel->retry_delay_ms < 128U) {
+        channel->retry_delay_ms = channel->retry_delay_ms ? channel->retry_delay_ms * 2U : 1U;
+    }
+    channel->retry_ms = bpf2socks_now_ms() + channel->retry_delay_ms;
+    struct bpf2socks_udp_downlink_channel **slot = &state->downlink_retries;
+    while (*slot && (*slot)->retry_ms < channel->retry_ms) slot = &(*slot)->retry_next;
+    channel->retry_next = *slot;
+    *slot = channel;
+}
+
+void bpf2socks_udp_downlink_rearm_due(struct bpf2socks_udp_state *state, uint64_t now_ms) {
+    while (state->downlink_retries && state->downlink_retries->retry_ms <= now_ms) {
+        struct bpf2socks_udp_downlink_channel *channel = state->downlink_retries;
+        state->downlink_retries = channel->retry_next;
+        channel->retry_ms = 0U;
+        if (bpf2socks_udp_epoll_modify(state, channel->fd, &channel->ref, EPOLLOUT | EPOLLONESHOT) < 0) {
+            bpf2socks_udp_session_drop(state, channel->ref.session);
+        }
+    }
+}
+
 static void retire_downlink_channel(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_udp_client_session *session,
     struct bpf2socks_udp_downlink_channel *channel,
     bool resume_session) {
     if (state == NULL || channel == NULL) return;
+    if (channel->retry_ms) {
+        struct bpf2socks_udp_downlink_channel **slot = &state->downlink_retries;
+        while (*slot && *slot != channel) slot = &(*slot)->retry_next;
+        if (*slot) *slot = channel->retry_next;
+    }
     unlink_downlink_channel(session, channel);
     bpf2socks_udp_epoll_remove(state, channel->fd);
     if (channel->fd >= 0) close(channel->fd);
@@ -526,7 +552,9 @@ static void retire_downlink_channel(
     if (resume_session && session != NULL && session->used &&
         session->downlink_pending_count == 0U && !session->downlink_waiting_budget &&
         session->downlink_paused) {
-        (void)bpf2socks_udp_downlink_set_paused(state, session, false);
+        if (bpf2socks_udp_downlink_set_paused(state, session, false) < 0) {
+            bpf2socks_udp_session_drop(state, session);
+        }
     }
 }
 
@@ -588,7 +616,7 @@ static struct bpf2socks_udp_downlink_channel *create_downlink_channel(
     channel->ref.fd = fd;
     channel->ref.session = session;
     channel->ref.downlink = channel;
-    if (bpf2socks_udp_epoll_add_events(state, fd, &channel->ref, EPOLLOUT) < 0) {
+    if (bpf2socks_udp_epoll_add_events(state, fd, &channel->ref, EPOLLOUT | EPOLLONESHOT) < 0) {
         int saved = errno;
         close(fd);
         free(channel);
@@ -643,8 +671,8 @@ int bpf2socks_udp_downlink_queue_packet(
 }
 
 void bpf2socks_udp_downlink_batch_init(struct bpf2socks_udp_downlink_batch *batch) {
-    memset(batch, 0, sizeof(*batch));
-    batch->fd = -1;
+    /* The first enqueue sets the destination and fills each used slot. */
+    batch->count = 0U;
 }
 
 static int fill_udp_downlink_pktinfo(
@@ -747,8 +775,12 @@ int bpf2socks_udp_downlink_flush_channel(
         struct bpf2socks_udp_downlink_packet *packet = (struct bpf2socks_udp_downlink_packet *)channel->queue.head;
         enum bpf2socks_udp_downlink_send_result result =
             send_downlink_channel_packet(channel, session, packet);
-        if (result == BPF2SOCKS_UDP_DOWNLINK_SEND_RETRY) return 0;
+        if (result == BPF2SOCKS_UDP_DOWNLINK_SEND_RETRY) {
+            defer_downlink(state, channel);
+            return 0;
+        }
         if (result == BPF2SOCKS_UDP_DOWNLINK_SEND_FATAL) return -1;
+        channel->retry_delay_ms = 0U;
 
         uint64_t now_ms = bpf2socks_now_ms();
         session->last_seen_ms = now_ms;
@@ -772,8 +804,8 @@ int bpf2socks_udp_downlink_batch_flush(
     struct mmsghdr vec[BPF2SOCKS_UDP_MAX_BATCH];
     struct iovec iov[BPF2SOCKS_UDP_MAX_BATCH];
     char control[BPF2SOCKS_UDP_MAX_BATCH][CMSG_SPACE(sizeof(struct in_pktinfo)) + CMSG_SPACE(sizeof(struct in6_pktinfo))];
-    memset(vec, 0, sizeof(vec));
-    memset(control, 0, sizeof(control));
+    memset(vec, 0, batch->count * sizeof(vec[0]));
+    if (batch->use_pktinfo) memset(control, 0, batch->count * sizeof(control[0]));
 
     for (unsigned int i = 0U; i < batch->count; ++i) {
         const struct bpf2socks_udp_msg *message = batch->messages[i];

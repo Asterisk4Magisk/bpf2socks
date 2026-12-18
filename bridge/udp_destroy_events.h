@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 /* One bit per UDP port. */
 #define BPF2SOCKS_UDP_PORT_BITMAP_BYTES (65536U / 8U)
@@ -27,11 +28,13 @@ static inline void bpf2socks_udp_port_bitmap_set(uint8_t *bitmap, uint16_t port)
 int bpf2socks_udp_destroy_events_open(void);
 
 /*
- * Reads every queued notification and sets each destroyed socket's local port
- * in port_bitmap. Returns the notifications read. *lost is set when the kernel
+ * Records the receive time per port when destroyed_ms is provided.
+ * Reads one bounded batch and sets each destroyed socket's local port
+ * in port_bitmap. Returns the count, or -1 on a socket error. *lost is set when the kernel
  * dropped notifications because the receive queue was full (ENOBUFS).
  */
-size_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lost);
+ssize_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *lost,
+    uint32_t *destroyed_ms, uint64_t now_ms);
 
 /*
  * 1 when some IPv4 or IPv6 UDP socket in this namespace still has local port

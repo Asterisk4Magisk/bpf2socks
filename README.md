@@ -71,6 +71,13 @@ bpf2socks --stats --pid FILE
 
 `--probe` prints a JSON capability result and can use a configuration to probe its requested IPv6/policy features. `--start` loads BPF state and starts the bridge; it holds `<pid>.lock` for its lifetime. `--stop` signals the PID only while that lock is held, so a stale PID file never signals an unrelated process, waits up to 10 seconds for the instance to finish its own cleanup, and then cleans resources described by the same configuration. `--pid /dev/null` disables the PID, lock, and statistics files for a caller that supervises the process itself. `--stats` prints JSON bridge counters (written only with `debugStats` and a real PID path). Missing required arguments return `2`; runtime failures return `1`; success returns `0`.
 
+TCP workers track separate handshake and relay queues in deadline order. Relays
+with no idle timeout need no timer. UDP workers watch socket destruction only
+while local sessions exist. A writable notification followed by a failed UDP
+send with a retryable error uses a one-shot watch and backs off from 1 to
+128 ms until progress resumes. Pending replies keep their original ordering. Each UDP worker shares one
+receive buffer between the client and relay paths. Queued datagrams own copies.
+
 Per-packet and per-connection failures are logged on the 1st, 2nd, 4th, 8th... occurrence of each message, so a persistent fault cannot flood the log.
 
 ## Configuration example

@@ -710,7 +710,10 @@ struct bpf2socks_udp_client_session *bpf2socks_udp_session_get(
     ++worker->udp_stats.udp_session_misses;
     bool local = bpf2socks_sockaddr_is_loopback(&packet->client_addr);
     /* Catch up on closes queued while unwatched before this session can match one. */
-    if (local && !state->destroy_events_armed) bpf2socks_udp_release_arm(state, worker, bpf2socks_now_ms());
+    if (local && !state->destroy_events_armed) {
+        bpf2socks_udp_release_arm(state, worker, bpf2socks_now_ms());
+        if (state->release_error) return NULL;
+    }
     session = alloc_session(state, worker);
     if (session == NULL) return NULL;
     memset(session, 0, sizeof(*session));
@@ -772,8 +775,7 @@ void bpf2socks_udp_session_expire_handshakes(
     }
 }
 
-void bpf2socks_udp_session_expire_idle(struct bpf2socks_udp_state *state) {
-    uint64_t now_ms = bpf2socks_now_ms();
+void bpf2socks_udp_session_expire_idle(struct bpf2socks_udp_state *state, uint64_t now_ms) {
     if (now_ms == 0U) return;
     uint64_t timeout_ms = state->idle_timeout_ms;
     struct bpf2socks_udp_client_session *session = state->lru_head;
@@ -791,8 +793,8 @@ void bpf2socks_udp_session_expire_idle(struct bpf2socks_udp_state *state) {
     }
 }
 
-void bpf2socks_udp_binding_expire_idle(struct bpf2socks_udp_state *state, struct bpf2socks_bridge_worker *worker) {
-    uint64_t now_ms = bpf2socks_now_ms();
+void bpf2socks_udp_binding_expire_idle(struct bpf2socks_udp_state *state,
+    struct bpf2socks_bridge_worker *worker, uint64_t now_ms) {
     if (now_ms == 0U) return;
     uint64_t timeout_ms = state->idle_timeout_ms;
     struct bpf2socks_udp_reply_binding *binding = state->binding_lru_head;

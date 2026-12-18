@@ -97,8 +97,7 @@ static int release_port_has_socket(
 /* Releases flagged local sessions whose port no UDP socket holds; clears the flags. */
 static void release_flagged_sessions(
     struct bpf2socks_udp_state *state,
-    struct bpf2socks_bridge_worker *worker,
-    uint64_t now_ms) {
+    struct bpf2socks_bridge_worker *worker) {
     struct release_port_results results;
     results.count = 0U;
     struct bpf2socks_udp_client_session *session = state->lru_head;
@@ -113,8 +112,7 @@ static void release_flagged_sessions(
         uint32_t owner_uid = worker->config->flow_metadata_token[0] ? session->owner_uid : UINT32_MAX;
         if (owner_uid == UINT32_MAX && (session->downlink_pending_count > 0U || session->downlink_waiting_budget)) {
             /* Replies still drain to the old socket's port: decide once they are done. */
-            session->release_retry_ms = now_ms + BPF2SOCKS_UDP_RELEASE_RETRY_MILLISECONDS;
-            bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
+            session->release_retry_ms = BPF2SOCKS_NO_DEADLINE;
             session = next;
             continue;
         }
@@ -131,38 +129,26 @@ static void release_flagged_sessions(
     memset(state->released_ports, 0, BPF2SOCKS_UDP_PORT_BITMAP_BYTES);
 }
 
-/* Records when each port in released_ports was last reported destroyed. */
-static void stamp_destroyed_ports(struct bpf2socks_udp_state *state, uint64_t now_ms) {
-    /* 0 means never, so a stamp that wraps to 0 is moved by one millisecond. */
-    uint32_t stamp = (uint32_t)now_ms == 0U ? 1U : (uint32_t)now_ms;
-    for (size_t word = 0U; word < BPF2SOCKS_UDP_PORT_BITMAP_BYTES / sizeof(uint64_t); ++word) {
-        uint64_t bits;
-        memcpy(&bits, state->released_ports + word * sizeof(uint64_t), sizeof(bits));
-        while (bits != 0U) {
-            unsigned bit = (unsigned)__builtin_ctzll(bits);
-            bits &= bits - 1U;
-            /* Bitmap byte i, bit j is port i * 8 + j; a little-endian word keeps that order. */
-            state->port_destroyed_ms[word * 64U + bit] = stamp;
-        }
-    }
-}
-
 void bpf2socks_udp_release_handle_events(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     uint64_t now_ms) {
     bool lost = false;
-    size_t count = bpf2socks_udp_destroy_events_drain(state->destroy_events_fd, state->released_ports, &lost);
-    worker->udp_stats.udp_release_events += count;
+    ssize_t count = bpf2socks_udp_destroy_events_drain(state->destroy_events_fd, state->released_ports,
+        &lost, state->port_destroyed_ms, now_ms);
+    if (count < 0) {
+        state->release_error = errno;
+        return;
+    }
+    worker->udp_stats.udp_release_events += (uint64_t)count;
     if (count == 0U && !lost) return;
-    if (count > 0U) stamp_destroyed_ports(state, now_ms);
     if (lost) {
         /* Some closes went unreported: check every local session instead. */
         ++worker->udp_stats.udp_release_events_lost;
         flag_all_local_sessions(state);
         state->check_new_sessions_until_ms = now_ms + BPF2SOCKS_UDP_RELEASE_RECENT_MILLISECONDS;
     }
-    release_flagged_sessions(state, worker, now_ms);
+    release_flagged_sessions(state, worker);
 }
 
 /* Watches notifications again and handles those queued while unwatched. */
@@ -170,8 +156,9 @@ void bpf2socks_udp_release_arm(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     uint64_t now_ms) {
-    if (bpf2socks_udp_epoll_modify(state, state->destroy_events_fd, &state->destroy_events_ref, EPOLLIN) != 0) {
-        BPF2SOCKS_LOG_THROTTLED("failed to watch UDP destroy notifications: errno=%d", errno);
+    if (bpf2socks_udp_epoll_add(state, state->destroy_events_fd, &state->destroy_events_ref) != 0) {
+        state->release_error = errno;
+        return;
     }
     state->destroy_events_armed = true;
     bpf2socks_udp_release_handle_events(state, worker, now_ms);
@@ -180,9 +167,12 @@ void bpf2socks_udp_release_arm(
 /* Stops wakeups for other apps' closes while no local session could match one. */
 void bpf2socks_udp_release_disarm_if_idle(struct bpf2socks_udp_state *state) {
     if (!state->destroy_events_armed || state->local_session_count > 0U) return;
-    if (bpf2socks_udp_epoll_modify(state, state->destroy_events_fd, &state->destroy_events_ref, 0U) == 0) {
-        state->destroy_events_armed = false;
+    /* A zero interest mask would still deliver EPOLLERR on queue overflow. */
+    if (epoll_ctl(state->epoll_fd, EPOLL_CTL_DEL, state->destroy_events_fd, NULL) != 0) {
+        state->release_error = errno;
+        return;
     }
+    state->destroy_events_armed = false;
 }
 
 /*
@@ -222,5 +212,5 @@ void bpf2socks_udp_release_retry(
         bpf2socks_udp_port_bitmap_set(state->released_ports, session_client_port(session));
         flagged = true;
     }
-    if (flagged) release_flagged_sessions(state, worker, now_ms);
+    if (flagged) release_flagged_sessions(state, worker);
 }

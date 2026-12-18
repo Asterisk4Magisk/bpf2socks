@@ -700,8 +700,8 @@ void bpf2socks_udp_dns_handle_upstream(
     struct bpf2socks_udp_state *state,
     struct bpf2socks_bridge_worker *worker,
     struct bpf2socks_udp_dns_channel *channel,
-    uint8_t *upstream_packets) {
-    if (state == NULL || worker == NULL || channel == NULL || upstream_packets == NULL ||
+    struct mmsghdr *upstream) {
+    if (state == NULL || worker == NULL || channel == NULL || upstream == NULL ||
         !channel->available || channel->udp_fd < 0) {
         return;
     }
@@ -711,15 +711,13 @@ void bpf2socks_udp_dns_handle_upstream(
         if (bpf2socks_udp_epoll_modify(
                 state, channel->udp_fd, &channel->relay_ref, 0U) < 0) {
             ++worker->udp_stats.udp_send_errors;
+            bpf2socks_udp_dns_close_channel(state, channel, bpf2socks_now_ms());
         }
         return;
     }
-    size_t stride = BPF2SOCKS_UDP_BUFFER_SIZE + BPF2SOCKS_MAX_SOCKS5_UDP_HEADER;
-
     struct bpf2socks_udp_msg messages[batch];
-    memset(messages, 0, sizeof(messages));
-    int received = bpf2socks_bridge_udp_recvmmsg(channel->udp_fd, messages, batch, upstream_packets,
-        stride, worker->config->flow_metadata_token);
+    int received = bpf2socks_bridge_udp_recvmmsg(channel->udp_fd, messages, batch, upstream,
+        worker->config->flow_metadata_token);
     if (received <= 0) {
         if (state->pending_budget != NULL) bpf2socks_udp_downlink_release_reservation(state);
         if (received < 0 && errno == EMSGSIZE) {
