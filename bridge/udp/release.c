@@ -12,6 +12,7 @@
 #include "bridge/udp/token.h"
 #include "core/log.h"
 #include "core/socket_util.h"
+#include "shared/netlink_reply.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -57,6 +58,8 @@ static void flag_all_local_sessions(struct bpf2socks_udp_state *state) {
 }
 
 #define BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS 256U
+#define RELEASE_BATCH_BUDGET_MS 8
+#define RELEASE_CHECK_DEFERRED (-2)
 
 /* Share one confirmation per port and owner in this pass. */
 struct release_port_results {
@@ -64,6 +67,7 @@ struct release_port_results {
     uint32_t owners[BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS];
     int8_t open[BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS];
     size_t count;
+    int64_t deadline_ms;
 };
 
 static int release_port_has_socket(
@@ -74,29 +78,35 @@ static int release_port_has_socket(
     for (size_t i = 0U; i < results->count; ++i) {
         if (results->ports[i] == port && results->owners[i] == owner_uid) return results->open[i];
     }
+    if (results->count == BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS ||
+        asterisk_netlink_now_ms() >= results->deadline_ms) return RELEASE_CHECK_DEFERRED;
     ++worker->udp_stats.udp_release_confirm_queries;
-    int open = bpf2socks_udp_destroy_events_port_open(port, owner_uid);
-    if (results->count < BPF2SOCKS_UDP_RELEASE_PORT_MEMO_SLOTS) {
-        results->ports[results->count] = port;
-        results->owners[results->count] = owner_uid;
-        results->open[results->count] = (int8_t)open;
-        ++results->count;
-    }
+    int open = bpf2socks_udp_destroy_events_port_open(port, owner_uid, results->deadline_ms);
+    if (open < 0) return open;
+    results->ports[results->count] = port;
+    results->owners[results->count] = owner_uid;
+    results->open[results->count] = (int8_t)open;
+    ++results->count;
     return open;
 }
 
 /* Releases flagged local sessions whose port no UDP socket holds; clears the flags. */
 static void release_flagged_sessions(
     struct bpf2socks_udp_state *state,
-    struct bpf2socks_bridge_worker *worker) {
+    struct bpf2socks_bridge_worker *worker, uint64_t now_ms, bool retry) {
     struct release_port_results results;
     results.count = 0U;
+    results.deadline_ms = asterisk_netlink_now_ms() + RELEASE_BATCH_BUDGET_MS;
     struct bpf2socks_udp_client_session *session = state->lru_head;
     while (session != NULL && session->used) {
         struct bpf2socks_udp_client_session *next = session->lru_next;
         uint16_t port = session_client_port(session);
-        if (!session_client_is_local(session) ||
-            !bpf2socks_udp_port_bitmap_has(state->released_ports, port)) {
+        if (retry && session->release_retry_ms > now_ms) {
+            bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
+        }
+        bool check = retry ? session->release_retry_ms != 0U && session->release_retry_ms <= now_ms
+                           : bpf2socks_udp_port_bitmap_has(state->released_ports, port);
+        if (!check || !session_client_is_local(session)) {
             session = next;
             continue;
         }
@@ -107,13 +117,21 @@ static void release_flagged_sessions(
             session = next;
             continue;
         }
+        session->release_retry_ms = 0U;
         int open = release_port_has_socket(&results, worker, port, session->owner_uid);
         if (open == 0) {
             bpf2socks_udp_token_forget_client(state, worker->config->listen_port, session);
             bpf2socks_udp_session_drop(state, session);
             ++worker->udp_stats.udp_closed_client_releases;
         } else if (open < 0) {
-            BPF2SOCKS_LOG_THROTTLED("UDP closed-client check failed: errno=%d", errno);
+            // Defer excess work. An inconclusive dump gets one retry, never a forced release.
+            if (open == RELEASE_CHECK_DEFERRED || (!retry && errno != ECANCELED)) {
+                session->release_retry_ms = now_ms + BPF2SOCKS_UDP_RELEASE_RETRY_MILLISECONDS;
+                bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
+            }
+            if (open == -1 && errno != ECANCELED) {
+                BPF2SOCKS_LOG_THROTTLED("UDP closed-client check failed: errno=%d", errno);
+            }
         }
         session = next;
     }
@@ -139,7 +157,7 @@ void bpf2socks_udp_release_handle_events(
         flag_all_local_sessions(state);
         state->check_new_sessions_until_ms = now_ms + BPF2SOCKS_UDP_RELEASE_RECENT_MILLISECONDS;
     }
-    release_flagged_sessions(state, worker);
+    release_flagged_sessions(state, worker, now_ms, false);
 }
 
 /* Watches notifications again and handles those queued while unwatched. */
@@ -190,18 +208,5 @@ void bpf2socks_udp_release_retry(
     uint64_t now_ms) {
     if (now_ms == 0U || now_ms < state->release_retry_due_ms) return;
     state->release_retry_due_ms = BPF2SOCKS_NO_DEADLINE;
-    bool flagged = false;
-    for (struct bpf2socks_udp_client_session *session = state->lru_head;
-         session != NULL && session->used;
-         session = session->lru_next) {
-        if (session->release_retry_ms == 0U) continue;
-        if (session->release_retry_ms > now_ms) {
-            bpf2socks_deadline_note(&state->release_retry_due_ms, session->release_retry_ms);
-            continue;
-        }
-        session->release_retry_ms = 0U;
-        bpf2socks_udp_port_bitmap_set(state->released_ports, session_client_port(session));
-        flagged = true;
-    }
-    if (flagged) release_flagged_sessions(state, worker);
+    release_flagged_sessions(state, worker, now_ms, true);
 }

@@ -3,6 +3,8 @@
 #include "bridge/udp/destroy_events.h"
 #include "bpf2socks.h"
 #include "core/util.h"
+#include "core/stop_event.h"
+#include "shared/netlink_reply.h"
 
 #include <errno.h>
 #include <linux/inet_diag.h>
@@ -49,7 +51,11 @@ ssize_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *l
     // Level-triggered epoll will deliver the remaining notifications.
     // Bound even consecutive ENOBUFS so stop and probe deadlines still run.
     for (unsigned reads = 0; reads < 128U; ++reads) {
-        ssize_t received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        ssize_t received = recv(fd, buffer, sizeof(buffer), MSG_DONTWAIT | MSG_TRUNC);
+        if (received > (ssize_t)sizeof(buffer)) {
+            *lost = true;
+            continue;
+        }
         if (received < 0) {
             if (errno == EINTR) continue;
             if (errno == ENOBUFS) {
@@ -82,7 +88,7 @@ ssize_t bpf2socks_udp_destroy_events_drain(int fd, uint8_t *port_bitmap, bool *l
 }
 
 /* Dumps the family's UDP sockets bound to port; 1 if any, 0 if none, -1 on error. */
-static int query_family(int fd, uint8_t family, uint16_t port, uint32_t owner_uid) {
+static int query_family(int fd, uint8_t family, uint16_t port, uint32_t owner_uid, int64_t deadline_ms) {
     struct {
         struct nlmsghdr header;
         struct inet_diag_req_v2 request;
@@ -104,20 +110,19 @@ static int query_family(int fd, uint8_t family, uint16_t port, uint32_t owner_ui
     message.ops[0].no = sizeof(message.ops) + 4U;
     message.ops[1].no = port;
     struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
-    ssize_t sent;
-    do {
-        sent = sendto(fd, &message, sizeof(message), 0, (struct sockaddr *)&kernel, sizeof(kernel));
-    } while (sent < 0 && errno == EINTR);
+    int64_t now = asterisk_netlink_now_ms();
+    if (now < 0) return -1;
+    if (now >= deadline_ms) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    ssize_t sent = sendto(fd, &message, sizeof(message), MSG_DONTWAIT, (struct sockaddr *)&kernel, sizeof(kernel));
     if (sent != (ssize_t)sizeof(message)) return -1;
 
     int found = 0;
     for (;;) {
-        ssize_t received = recv(fd, buffer, sizeof(buffer), 0);
-        if (received < 0 && errno == EINTR) continue;
-        if (received <= 0) {
-            if (received == 0) errno = EIO;
-            return -1;
-        }
+        int received = asterisk_netlink_receive(fd, bpf2socks_stop_event_fd(), deadline_ms, buffer, sizeof(buffer));
+        if (received < 0) return -1;
         size_t remaining = (size_t)received;
         for (struct nlmsghdr *header = (struct nlmsghdr *)buffer;
              NLMSG_OK(header, remaining);
@@ -128,21 +133,23 @@ static int query_family(int fd, uint8_t family, uint16_t port, uint32_t owner_ui
                 errno = error->error < 0 ? -error->error : EIO;
                 return -1;
             }
-            if (header->nlmsg_type == SOCK_DIAG_BY_FAMILY &&
-                header->nlmsg_len >= NLMSG_LENGTH(sizeof(struct inet_diag_msg))) {
-                const struct inet_diag_msg *info = NLMSG_DATA(header);
-                if (owner_uid == UINT32_MAX || owner_uid == info->idiag_uid) found = 1;
+            if (header->nlmsg_type != SOCK_DIAG_BY_FAMILY ||
+                header->nlmsg_len < NLMSG_LENGTH(sizeof(struct inet_diag_msg))) {
+                errno = EPROTO;
+                return -1;
             }
+            const struct inet_diag_msg *info = NLMSG_DATA(header);
+            if (owner_uid == UINT32_MAX || owner_uid == info->idiag_uid) found = 1;
         }
     }
 }
 
-int bpf2socks_udp_destroy_events_port_open(uint16_t port, uint32_t owner_uid) {
-    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+int bpf2socks_udp_destroy_events_port_open(uint16_t port, uint32_t owner_uid, int64_t deadline_ms) {
+    int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_SOCK_DIAG);
     if (fd < 0) return -1;
     /* IPv4 clients may also live on dual-stack IPv6 sockets, so query both. */
-    int result = query_family(fd, AF_INET, port, owner_uid);
-    if (result == 0) result = query_family(fd, AF_INET6, port, owner_uid);
+    int result = query_family(fd, AF_INET, port, owner_uid, deadline_ms);
+    if (result == 0) result = query_family(fd, AF_INET6, port, owner_uid, deadline_ms);
     int saved = errno;
     close(fd);
     errno = saved;
