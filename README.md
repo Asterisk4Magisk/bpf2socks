@@ -2,20 +2,30 @@
 
 `bpf2socks` is a root Android/Linux traffic bridge. It uses cgroup and socket eBPF programs to retain original destinations, then forwards TCP and UDP through a SOCKS5 upstream. It supports UID policy, private/direct CIDR policy, interface policy, DNS transaction tracking, connected UDP, full-cone UDP reply bindings, worker sharding, and runtime statistics.
 
-The source root includes a standalone GNU Make build for Linux and Android. A parent Android project may instead compile every userspace `.c` file (the root and its module directories, excluding `*.bpf.c`) together as a PIE executable with the source root on the include path (`-I<root>`), commonly packaged as `libbpf2socks.so`.
+The source root includes a standalone GNU Make build for Linux and Android. A parent Android project may instead compile every userspace `.c` file (the root and its module directories recursively, excluding `*.bpf.c`) together as a PIE executable with the source root on the include path (`-I<root>`), commonly packaged as `libbpf2socks.so`.
 
 ## Source layout
 
 | Path | Responsibility |
 | --- | --- |
 | `main.c`, `bpf2socks.h` | CLI entry point (`--probe`, `--start`, `--stop`, `--stats`); shared limits, config and wire types |
-| `core/` | Config parsing, JSON, logging, stop event, resource limits, capability probes, socket helpers, token and original-destination helpers |
-| `bridge/` | The relay: worker threads (`bridge.c`), statistics, TCP splice relay (`tcp.c`), UDP worker (`udp*.c`), DNS fast path, SOCKS5 encoding |
-| `bpf/` | Userspace BPF: syscalls, the embedded object loader, cgroup program generation (`cgroup_prog.c`), runtime lifecycle (`runtime.c`), policy maps and watchers |
+| `core/` | Configuration and JSON parsing, interface selectors, tokens, resource limits, probes, logging, sockets and stop events |
+| `bridge/` | Listener and worker lifetime, shared deadlines and statistics |
+| `bridge/protocol/` | SOCKS5 negotiation, address conversion and UDP datagram encoding and decoding |
+| `bridge/tcp/` | Worker and connection lifetime, destination lookup, handshake and bidirectional splice |
+| `bridge/udp/` | Worker state, event registration, sessions, association, relay traffic, tokens, budgets and release notifications |
+| `bridge/udp/reply/` | Full-cone reply bindings and index, source sockets, downlink batching and queues |
+| `bridge/udp/dns/` | DNS packet parsing and transaction table, shared channel lifetime and query/response forwarding |
+| `fastpath/` | Startup selection, BPF map operations, UDP segmentation and aggregation |
+| `fastpath/uring/` | Ring primitives, startup probe and multishot UDP receive |
+| `bpf/` | Runtime lifecycle, syscall wrappers and reuseport registration |
+| `bpf/cgroup/` | Instruction builder and program assembly, policy, peer tracking and token emission |
+| `bpf/policy/` | CIDR loading, interface and network watchers, route netlink subscriptions |
+| `bpf/tc/` | Embedded TC object loading and IPv6 UDP recovery |
 | `kern/` | Kernel programs (`tc_redirect.bpf.c`, embedded into the executable) and the ABI headers they share with userspace |
 | `shared/` | Contracts kept byte-identical with the `asteriskd` supervisor |
 
-Every project include names its header from the source root, for example `#include "bridge/socks5.h"`. Functions and types with external linkage use the `bpf2socks_` prefix, followed by their module (`bpf2socks_udp_session_drop`, `bpf2socks_bpf_map_update`); file-local helpers carry no prefix. Every diagnostic is a single stderr line prefixed with `bpf2socks: `.
+Every project include names its header from the source root, for example `#include "bridge/protocol/socks5.h"`. Functions and types with external linkage use the `bpf2socks_` prefix, followed by their module (`bpf2socks_udp_session_drop`, `bpf2socks_bpf_map_update`); file-local helpers carry no prefix. Every diagnostic is a single stderr line prefixed with `bpf2socks: `.
 
 ## Standalone build
 
@@ -63,20 +73,82 @@ This removes only the repository-local `build/` directory.
 ## Command line
 
 ```text
-bpf2socks --probe [--config FILE]
-bpf2socks --start --config FILE --pid FILE
+bpf2socks --probe [--config FILE] [--dns-enhancement]
+bpf2socks --start --config FILE --pid FILE [--dns-enhancement]
 bpf2socks --stop --config FILE --pid FILE
 bpf2socks --stats --pid FILE
 ```
 
-`--probe` prints a JSON capability result and can use a configuration to probe its requested IPv6/policy features. `--start` loads BPF state and starts the bridge; it holds `<pid>.lock` for its lifetime. `--stop` signals the PID only while that lock is held, so a stale PID file never signals an unrelated process, waits up to 10 seconds for the instance to finish its own cleanup, and then cleans resources described by the same configuration. `--pid /dev/null` disables the PID, lock, and statistics files for a caller that supervises the process itself. `--stats` prints JSON bridge counters (written only with `debugStats` and a real PID path). Missing required arguments return `2`; runtime failures return `1`; success returns `0`.
+`--probe` checks the configured policy and loads the required TC and reuseport
+programs with private maps. It reports these capabilities independently of
+the hotspot policy. Probe resources are never pinned.
+
+`--start` holds `<pid>.lock` through shutdown. The lock file remains in place
+across restarts. `--stop` signals a running instance and waits up to 10 seconds
+to acquire the same lock before cleaning up pins. It gets the signal target
+from a kernel record lock held only while the bridge can handle signals.
+A stale PID file cannot select the target. Lock failures leave the pins untouched.
+Stopping again after cleanup succeeds. Failures to inspect or detach owned UDP6
+filters or to remove fixed pins are reported as runtime errors.
+Use `--pid /dev/null` when the caller manages the process and
+single-instance exclusion. This disables PID, lock and statistics files.
+`--stats` prints JSON counters when `debugStats` and a real PID path are used.
+Missing arguments return `2`, runtime failures return `1` and success returns `0`.
 
 TCP workers track separate handshake and relay queues in deadline order. Relays
 with no idle timeout need no timer. UDP workers watch socket destruction only
 while local sessions exist. A writable notification followed by a failed UDP
 send with a retryable error uses a one-shot watch and backs off from 1 to
-128 ms until progress resumes. Pending replies keep their original ordering. Each UDP worker shares one
-receive buffer between the client and relay paths. Queued datagrams own copies.
+128 ms until progress resumes. Pending replies keep their original ordering.
+When a channel makes no send progress for the UDP idle timeout, the worker
+discards that channel's backlog and returns its budget. Uplink activity does
+not extend this deadline.
+
+UDP sessions match the client address, port and UID in both upstream modes.
+Workers reserve fixed-capacity pools and initialize slots on first use.
+Full-cone peers share the client session and expire independently. A binding
+with queued replies stays pinned until those replies drain or expire.
+Workers waiting for receive space wake when a full slot of the requested
+size fits, including the queue overhead for GRO segments.
+
+A datagram that exceeds the route MTU is dropped individually, including on retry. The epoll backend shares
+receive storage between the client and relay paths. Queued datagrams own copies.
+
+### Automatic kernel feature selection
+
+`--start` automatically selects supported operations in the helper's own execution context.
+A failed probe keeps the baseline for that capability until restart. The
+`fastpath` log line records the selected TCP token operation, per-family
+UDP options and io_uring eligibility. No packet handler probes kernel support.
+The separate `--probe` command checks the required bridge features only.
+
+Large UID lists and direct CIDR files use batch writes on supported map types.
+Bypass UIDs override selected UIDs. CIDR coverage includes pending entries.
+Atomic lookup and deletion apply only to TCP tokens. A connected UDP
+binding can restore an evicted token only if the key is free. An existing
+mapping must match the original destination, flags and UID. Closing a client
+invalidates its local cache entries and leaves shared keys to the bounded LRU.
+
+After a per-family loopback check, GSO packs runs of at least four
+consecutive equal-length records already in a batch. Each record
+retains its own header and UID. No waiting or reordering is introduced. Local
+client replies must use the same binding and pktinfo. Raw replies, hotspot
+sessions and shared DNS channels retain the ordinary datagram path.
+
+Connected local UDP relays use io_uring on Linux 6.12 or newer when the
+pending budget is sufficient and the buffer ring, multishot receive,
+buffer availability, cancellation, rearming and epoll wakeup tests pass. Otherwise the helper
+uses epoll and enables GRO per address family after verifying aggregate
+delivery and segment metadata. Each datagram is decoded and authenticated
+separately. Plain multishot recv cannot supply GRO segment metadata.
+
+Each UDP worker owns its ring and uses the existing epoll set for other events.
+Posted receives reserve at most a quarter of the shared pending budget across
+all workers. If ring initialization fails, that worker starts with epoll.
+After buffer exhaustion the worker checks available slots before resuming
+readers. If cancellation or the availability query fails, it cancels its
+remaining requests and drains completed datagrams for live sessions before
+moving them to epoll. Other workers keep their selected backends.
 
 Per-packet and per-connection failures are logged on the 1st, 2nd, 4th, 8th... occurrence of each message, so a persistent fault cannot flood the log.
 
@@ -164,6 +236,8 @@ A present field must be well formed: numbers are unsigned decimals within their 
 
 ### Policy fields
 
+The supervisor passes `--dns-enhancement` only with DNS interception enabled.
+
 | Field | Description |
 | --- | --- |
 | `policy.mode` | `0` blacklist, `1` whitelist, `2` global; default `2`. |
@@ -181,6 +255,10 @@ The bridge automatically bypasses its own effective GID so its SOCKS connections
 
 ## Platform requirements and safety
 
+TCP Fast Open and `TCP_QUICKACK` are best-effort optimizations. Startup and `--probe` require the splice relay and omit optional TCP flags from capability checks.
+
+Both local cgroup hooks and hotspot TC filters publish the original destination in the token map. TCP and UDP listeners require token-based delivery. They cannot accept untagged transparent redirects.
+
 Run as root with a mounted BPF filesystem, a usable cgroup hierarchy, the required BPF program/map/link types, the `sock_diag` UDP destroy multicast groups (checked by `--probe`), and sufficient file-descriptor limits. The program attempts to raise `RLIMIT_NOFILE` to 65535 and further reduces configured capacities when the available limit is lower.
 
 Cgroup hooks prefer multi-program attachment. If an exclusive attachment blocks it, the six connect/sendmsg/recvmsg hooks may temporarily replace an existing program only when its translated instructions are exactly `r0 = 1; exit`. Unknown programs, unreadable instructions, and other attachment modes remain conflicts. This behavior applies with or without DNS enhancement.
@@ -191,11 +269,22 @@ Each UDP session or DNS channel owns its UDP ASSOCIATE relay port among all work
 
 Hotspot datagrams that the IP layer fragmented follow the verdict of their first fragment, which carries the ports. A later fragment that arrives without its first fragment's verdict is dropped rather than forwarded past the proxy. Fragments of other protocols pass unchanged. DNS responses larger than a hotspot client's route MTU fall back from the raw reply socket to a UDP socket so that the kernel can fragment them.
 
-A local datagram whose token the bridge no longer knows is answered with an ICMP port unreachable. This happens when the token was evicted from the shared LRU token map, or when the datagram was sent to an instance that has since restarted. A connected socket then fails with `ECONNREFUSED`, and its application can reconnect instead of waiting on a silent drop. While the client's session still holds the connected binding, the bridge restores and republishes the token instead. Tokens of local sessions whose socket is found closed are deleted. A SOCKS5 UDP reply addressed by domain (ATYP 3) is matched to the session's most recently used binding with the same port.
+A local datagram whose token the bridge no longer knows is answered with an ICMP port unreachable. This happens when the token was evicted from the shared LRU token map, or when the datagram was sent to an instance that has since restarted. A connected socket then fails with `ECONNREFUSED`, and its application can reconnect instead of waiting on a silent drop. While the client's session still holds the connected binding, the bridge restores and republishes the token instead. When a local socket closes, the worker invalidates its cached tokens. A SOCKS5 UDP reply addressed by domain (ATYP 3) is matched to the session's most recently used binding with the same port.
 
 For TCP, `getpeername()` on a proxied socket returns the original destination: the CONNECT hook records it by socket cookie, since the bridge consumes the TCP token on accept. A reset or error on either side of a relayed connection resets the other side, and a connection whose SOCKS5 handshake fails or times out is reset, so applications read `ECONNRESET` rather than an orderly EOF. Proxy cores answer CONNECT before dialing, so a refused destination still appears as a connection that the core then closes.
 
+Interface and route watchers update only changed map keys. At capacity, each
+new key replaces a stale one. An update failure triggers a best-effort rollback.
+Incomplete netlink dumps are discarded. Default network detection withdraws
+its readiness marker until a complete snapshot is available.
+
 Sockets that an Android app explicitly bound to a network (`Network.bindSocket`, `bindProcessToNetwork`) are bypassed when that network is not a default network, so captive portal logins and cellular-only services use the network they chose. The bridge derives the default networks from the policy routing rules and refreshes them when the rules change. Sockets bound to a default network, as QUIC connection migration binds them, stay proxied, and so does every socket while the default networks are unknown.
+
+Known TCP limitations:
+
+- `getsockname()` on a proxied socket returns a loopback address, so protocols that announce the local address (FTP active mode, SIP) carry the wrong one.
+- Application TCP keepalive and `TCP_USER_TIMEOUT` only probe the local bridge, not the remote path.
+- Urgent data (`MSG_OOB`) is not relayed. MPTCP and SCTP sockets are bypassed.
 
 Known UDP limitations:
 
@@ -203,12 +292,6 @@ Known UDP limitations:
 - A per-datagram `IP_PKTINFO` interface cannot be honored, and such datagrams are not delivered.
 - Replies to peers that contacted a local socket directly are proxied like any other datagram, so server-role UDP (inbound P2P, a listening WireGuard port) does not work.
 - With DNS hijacking enabled, port-53 traffic to private and LAN resolvers is proxied too.
-
-Known TCP limitations:
-
-- `getsockname()` on a proxied socket returns a loopback address, so protocols that announce the local address (FTP active mode, SIP) carry the wrong one.
-- Application TCP keepalive and `TCP_USER_TIMEOUT` only probe the local bridge, not the remote path.
-- Urgent data (`MSG_OOB`) is not relayed. MPTCP and SCTP sockets are bypassed.
 
 The configuration controls pinned objects, cgroup attachment, PID signaling, and traffic interception. Generate it from trusted application state and use an application-specific `pinnedObjectDir`.
 

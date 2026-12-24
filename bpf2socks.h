@@ -4,13 +4,14 @@
 #ifndef BPF2SOCKS_H
 #define BPF2SOCKS_H
 
+#include "fastpath/plan.h"
+
 #include <linux/bpf.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-
 
 /* Enhancement module wire contract; proxy marks include routing bits. */
 #define BPF2SOCKS_DNS_MARK_MASK UINT32_C(0x61000000)
@@ -110,7 +111,6 @@ struct bpf2socks_policy_config {
     size_t uid_count;
     uint32_t bypass_uids[BPF2SOCKS_MAX_UIDS];
     size_t bypass_uid_count;
-    bool self_bypass_gid_enabled;
     uint32_t self_bypass_gid;
     size_t hotspot_interface_count;
     char ignored_interfaces[BPF2SOCKS_MAX_INTERFACES][BPF2SOCKS_MAX_INTERFACE_NAME_LEN];
@@ -131,13 +131,19 @@ struct bpf2socks_sockaddr {
     uint8_t addr[16];
 };
 
-struct bpf2socks_udp_msg {
+struct bpf2socks_udp_tx_msg {
     struct bpf2socks_sockaddr addr;
     struct sockaddr_storage source;
     uint32_t owner_uid;
     uint8_t *payload;
     size_t payload_len;
-    /* Receive only: errno-style reason this datagram is unusable, or 0. */
+};
+
+struct bpf2socks_udp_rx_msg {
+    struct bpf2socks_sockaddr addr;
+    uint8_t *payload;
+    size_t payload_len;
+    /* errno-style reason this datagram is unusable, or 0. */
     int error;
 };
 
@@ -182,13 +188,9 @@ struct bpf2socks_runtime_config {
     uint16_t listen_port;
     char pinned_object_dir[BPF2SOCKS_MAX_PATH_LEN];
     char cgroup_path[BPF2SOCKS_MAX_PATH_LEN];
-    bool enable_ipv6;
-    bool enable_dns_hijack;
     bool debug_stats;
     uint8_t token_ipv4_prefix[4];
-    uint32_t token_ipv4_prefix_bits;
     uint8_t token_ipv6_prefix[16];
-    uint32_t token_ipv6_prefix_bits;
     uint32_t worker_count;
     uint32_t tcp_buffer_size;
     uint32_t max_tcp_sessions;
@@ -196,17 +198,18 @@ struct bpf2socks_runtime_config {
     uint32_t tcp_idle_timeout_milliseconds;
     uint32_t udp_socket_buffer_size;
     uint32_t udp_batch_size;
+    struct bpf2socks_fastpath fastpath;
     uint32_t max_udp_sessions;
     uint32_t max_udp_bindings;
     uint32_t udp_idle_timeout_milliseconds;
     uint32_t max_udp_pending_bytes;
     uint32_t dns_transaction_timeout_milliseconds;
-    int token_map_fd;
-    int reuseport_tcp4_map_fd;
-    int reuseport_udp4_map_fd;
-    int reuseport_tcp6_map_fd;
-    int reuseport_udp6_map_fd;
-    int reuseport_prog_fd;
+    struct bpf2socks_policy_config policy;
 };
+
+/* DNS interception also needs IPv6 sockets when general IPv6 proxying is off. */
+static inline bool bpf2socks_needs_ipv6(const struct bpf2socks_runtime_config *config) {
+    return config->policy.enable_ipv6 || config->policy.enable_dns_hijack;
+}
 
 #endif

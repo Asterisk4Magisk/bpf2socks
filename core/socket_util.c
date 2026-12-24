@@ -5,53 +5,14 @@
 
 #include "core/socket_util.h"
 #include "bpf2socks.h"
-#include "core/compat.h"
 
 #include <arpa/inet.h>
 #include <asm/unistd.h>
 #include <errno.h>
-#include <linux/netlink.h>
-#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-
-int bpf2socks_netlink_wait(int fd, int stop_fd, int timeout_ms) {
-    struct pollfd fds[] = {{.fd = fd, .events = POLLIN}, {.fd = stop_fd, .events = POLLIN}};
-    int ready;
-    do {
-        ready = poll(fds, 2U, timeout_ms);
-    } while (ready < 0 && errno == EINTR);
-    if (ready <= 0) return ready;
-    if (fds[1].revents || (fds[0].revents & (POLLHUP | POLLNVAL))) return -1;
-    /* POLLERR may be ENOBUFS, which the receiver handles with a full refresh. */
-    return (fds[0].revents & (POLLIN | POLLERR)) ? 1 : -1;
-}
-
-int bpf2socks_route_open(uint32_t groups) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0) return -1;
-    struct sockaddr_nl local = {.nl_family = AF_NETLINK, .nl_groups = groups};
-    if (bind(fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
-
-int bpf2socks_route_resubscribe(int *fd, int stop_fd, uint32_t groups, int *delay_ms) {
-    close(*fd);
-    *fd = -1;
-    do {
-        if (bpf2socks_netlink_wait(-1, stop_fd, *delay_ms) < 0) return -1;
-        if (*delay_ms < 32000) *delay_ms *= 2;
-        *fd = bpf2socks_route_open(groups);
-    } while (*fd < 0);
-    return 0;
-}
 
 uint32_t bpf2socks_socket_clamp_buffer(uint32_t requested, uint32_t fallback) {
     uint32_t value = requested == 0U ? fallback : requested;

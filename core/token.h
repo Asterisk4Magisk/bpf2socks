@@ -16,24 +16,21 @@
  * loopback, so their client-less key is the one to try first.
  */
 bool bpf2socks_token_key_is_loopback(const struct bpf2socks_token_key *key);
-int bpf2socks_token_lookup(int map_fd, const struct bpf2socks_token_key *key, struct bpf2socks_original_dst *out);
 int bpf2socks_token_take(
     int map_fd,
     const struct bpf2socks_token_key *key,
     struct bpf2socks_original_dst *out,
     bool *delete_failed);
-int bpf2socks_token_prefix_parse4(const char *text, uint8_t out[4], uint32_t *prefix_bits);
-bool bpf2socks_token_prefix_match4(
-    uint32_t addr_net,
-    const uint8_t prefix[4],
-    uint32_t prefix_bits);
-uint32_t bpf2socks_token_prefix_imm4(const uint8_t prefix[4], uint32_t prefix_bits);
-uint32_t bpf2socks_token_prefix_host_mask4(uint32_t prefix_bits);
-int bpf2socks_token_prefix_parse6(const char *text, uint8_t out[16], uint32_t *prefix_bits);
-bool bpf2socks_token_prefix_match6(
-    const uint8_t addr[16],
-    const uint8_t prefix[16],
-    uint32_t prefix_bits);
+
+int bpf2socks_token_to_sockaddr(const struct bpf2socks_original_dst *src, struct bpf2socks_sockaddr *dst);
+
+/* The token layout fixes the IPv4 pool and the width of the IPv6 prefix. */
+#define BPF2SOCKS_TOKEN_IPV4_HOST_MASK (UINT32_MAX >> BPF2SOCKS_TOKEN_IPV4_PREFIX_BITS)
+#define BPF2SOCKS_TOKEN_IPV6_PREFIX_BYTES (BPF2SOCKS_TOKEN_IPV6_PREFIX_BITS / 8U)
+
+int bpf2socks_token_prefix_parse4(const char *text, uint8_t out[4]);
+uint32_t bpf2socks_token_prefix_imm4(const uint8_t prefix[4]);
+int bpf2socks_token_prefix_parse6(const char *text, uint8_t out[16]);
 uint32_t bpf2socks_token_prefix_word6(const uint8_t prefix[16], size_t offset);
 
 enum bpf2socks_token_lookup_mode {

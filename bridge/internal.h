@@ -6,7 +6,6 @@
 
 #include "bpf2socks.h"
 #include "bridge/stats.h"
-#include "bridge/udp_budget.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,19 +15,13 @@
 #include <sys/socket.h>
 #include <time.h>
 
-#define BPF2SOCKS_UDP_BUFFER_SIZE 65535U
-#define BPF2SOCKS_SESSION_HASH_BUCKETS 4096U
-#define BPF2SOCKS_MAX_SOCKS5_UDP_HEADER 92U
 /* Wait cap used only while debug statistics are published. */
 #define BPF2SOCKS_WORKER_TIMED_WAIT_MILLISECONDS 1000
-/* Fallback retry while descriptors held by other processes keep accept() failing. */
-#define BPF2SOCKS_TCP_FD_BACKOFF_MILLISECONDS 1000
 #define BPF2SOCKS_NO_DEADLINE UINT64_MAX
 #define BPF2SOCKS_CACHE_LINE_SIZE 64
 
+struct bpf2socks_udp_budget;
 struct bpf2socks_udp_relay_registry;
-
-struct bpf2socks_udp_downlink_channel;
 
 struct bpf2socks_tcp_budget {
     size_t cap;
@@ -42,6 +35,7 @@ struct bpf2socks_bridge_worker {
     int udp4_listener_fd;
     int udp6_listener_fd;
     int epoll_fd;
+    int token_map_fd;
     struct sockaddr_storage socks_addr;
     socklen_t socks_addr_len;
     const struct bpf2socks_runtime_config *config;
@@ -60,6 +54,7 @@ struct bpf2socks_bridge_worker {
     pthread_mutex_t stats_snapshot_mutex;
     bool stats_snapshot_mutex_initialized;
 };
+
 void bpf2socks_deadline_note(uint64_t *next_deadline_ms, uint64_t deadline_ms);
 int bpf2socks_deadline_wait_timeout(uint64_t next_deadline_ms, uint64_t now_ms, bool debug_stats);
 void bpf2socks_bridge_publish_stats(struct bpf2socks_bridge_worker *worker, bool udp,
@@ -73,6 +68,5 @@ int bpf2socks_bridge_stats_start(
 void bpf2socks_bridge_stats_finish(pthread_t thread);
 int bpf2socks_bridge_udp_run(struct bpf2socks_bridge_worker *worker);
 int bpf2socks_bridge_tcp_run(struct bpf2socks_bridge_worker *worker);
-
 
 #endif

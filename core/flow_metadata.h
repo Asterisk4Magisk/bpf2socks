@@ -9,9 +9,7 @@
 #include <string.h>
 #include <netinet/in.h>
 
-#define FLOW_METADATA_USERNAME "__asterisk_flow_v1"
 #define FLOW_METADATA_MAX_HEADER 92
-#define FLOW_METADATA_UNKNOWN_UID UINT32_MAX
 
 /* PROXY v2, custom TLV 0xe0: version 1, 32-byte credential, uint32 UID. */
 static inline size_t flow_metadata_encode(uint8_t *out, size_t cap, const struct sockaddr *source,

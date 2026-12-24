@@ -5,7 +5,6 @@
 #include "bpf2socks.h"
 #include "core/log.h"
 
-#include <linux/unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -15,23 +14,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#ifndef BPF_OBJ_NAME_LEN
-#define BPF_OBJ_NAME_LEN 16
-#endif
-
 #define BPF2SOCKS_LOG_BUF_SIZE 65536U
-
-#ifndef __NR_bpf
-#if defined(__aarch64__)
-#define __NR_bpf 280
-#elif defined(__arm__)
-#define __NR_bpf 386
-#elif defined(__i386__)
-#define __NR_bpf 357
-#elif defined(__x86_64__)
-#define __NR_bpf 321
-#endif
-#endif
 
 static long bpf_sys(enum bpf_cmd cmd, union bpf_attr *attr, unsigned int size) {
     return syscall(__NR_bpf, cmd, attr, size);
@@ -48,14 +31,22 @@ int bpf2socks_bpf_map_create(enum bpf_map_type type, uint32_t key_size, uint32_t
     return (int)bpf_sys(BPF_MAP_CREATE, &attr, sizeof(attr));
 }
 
-int bpf2socks_bpf_map_update(int map_fd, const void *key, const void *value) {
+static int map_update(int map_fd, const void *key, const void *value, uint64_t flags) {
     union bpf_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.map_fd = (uint32_t)map_fd;
     attr.key = (uint64_t)(uintptr_t)key;
     attr.value = (uint64_t)(uintptr_t)value;
-    attr.flags = BPF_ANY;
+    attr.flags = flags;
     return (int)bpf_sys(BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+}
+
+int bpf2socks_bpf_map_update(int map_fd, const void *key, const void *value) {
+    return map_update(map_fd, key, value, BPF_ANY);
+}
+
+int bpf2socks_bpf_map_insert(int map_fd, const void *key, const void *value) {
+    return map_update(map_fd, key, value, BPF_NOEXIST);
 }
 
 int bpf2socks_bpf_map_lookup(int map_fd, const void *key, void *value) {
@@ -74,6 +65,19 @@ int bpf2socks_bpf_map_next_key(int map_fd, const void *key, void *next_key) {
     attr.key = (uint64_t)(uintptr_t)key;
     attr.next_key = (uint64_t)(uintptr_t)next_key;
     return (int)bpf_sys(BPF_MAP_GET_NEXT_KEY, &attr, sizeof(attr));
+}
+
+int bpf2socks_bpf_map_update_batch(int fd, const void *keys, const void *values, uint32_t count) {
+    union bpf_attr attr = {0};
+    attr.batch.map_fd = (uint32_t)fd;
+    attr.batch.keys = (uint64_t)(uintptr_t)keys;
+    attr.batch.values = (uint64_t)(uintptr_t)values;
+    attr.batch.count = count;
+    if (bpf_sys(BPF_MAP_UPDATE_BATCH, &attr, sizeof(attr)) < 0) return -1;
+    /* Never publish an incomplete policy, even on a short successful call. */
+    if (attr.batch.count == count) return 0;
+    errno = EIO;
+    return -1;
 }
 
 int bpf2socks_bpf_map_lookup_and_delete(int map_fd, const void *key, void *value) {
@@ -148,7 +152,7 @@ static int load_prog_with_retry(
     attr.log_size = log_level != 0U ? log_size : 0U;
     attr.log_level = log_level;
     if (name != NULL) {
-        snprintf(attr.prog_name, BPF_OBJ_NAME_LEN, "%s", name);
+        snprintf(attr.prog_name, sizeof(attr.prog_name), "%s", name);
     }
     /* Like libbpf, retry only the verifier's transient EAGAIN. Keep this
      * bounded; permanent verifier/resource failures must fail startup. */
@@ -373,7 +377,7 @@ int bpf2socks_bpf_prog_detach(int cgroup_fd, int prog_fd, enum bpf_attach_type a
             bpf2socks_log("BPF hook %u restoration skipped: attachment changed externally", (unsigned)attach_type);
             close(entry->original_fd);
             entry->active = false;
-            errno = EBUSY;
+            errno = ESTALE;
             return -1;
         }
         // Restore directly, without first leaving the hook empty.

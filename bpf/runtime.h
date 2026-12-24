@@ -12,6 +12,9 @@
 struct bpf2socks_interface_runtime;
 struct bpf2socks_network_runtime;
 
+#define BPF2SOCKS_CGROUP_HOOK_COUNT 6U
+#define BPF2SOCKS_PROBE_MAP_ENTRIES 16U
+
 struct bpf2socks_bpf_runtime {
     int cgroup_fd;
     int uid_map_fd;
@@ -47,46 +50,21 @@ struct bpf2socks_bpf_runtime {
     int tc_ingress_prog_fd;
     int tc_egress_prog_fd;
     int reuseport_prog_fd;
-    int connect4_prog_fd;
-    int connect6_prog_fd;
-    int connect6_v4mapped_prog_fd;
-    int udp4_sendmsg_prog_fd;
-    int udp6_sendmsg_prog_fd;
-    int udp6_v4mapped_sendmsg_prog_fd;
+    int cgroup_prog_fds[BPF2SOCKS_CGROUP_HOOK_COUNT];
+    size_t attached_count;
     int udp4_getpeername_prog_fd;
     int udp6_getpeername_prog_fd;
-    int udp4_recvmsg_prog_fd;
-    int udp6_recvmsg_prog_fd;
-    int udp6_v4mapped_recvmsg_prog_fd;
     struct bpf2socks_interface_runtime *interfaces;
     struct bpf2socks_network_runtime *networks;
 };
 
-int bpf2socks_udp6_recovery_start(struct bpf2socks_bpf_runtime *runtime);
-void bpf2socks_udp6_recovery_stop(struct bpf2socks_bpf_runtime *runtime);
-void bpf2socks_udp6_recovery_cleanup(void);
-int bpf2socks_bpf_object_load_tc_programs(
-    const struct bpf2socks_runtime_config *config,
-    const struct bpf2socks_policy_config *policy,
-    struct bpf2socks_bpf_runtime *runtime,
-    bool log_error);
-
-int bpf2socks_interface_policy_start(
-    const struct bpf2socks_policy_config *policy,
-    struct bpf2socks_bpf_runtime *runtime);
-void bpf2socks_interface_policy_stop(struct bpf2socks_bpf_runtime *runtime);
-int bpf2socks_network_selection_start(struct bpf2socks_bpf_runtime *runtime);
-void bpf2socks_network_selection_stop(struct bpf2socks_bpf_runtime *runtime);
-
 int bpf2socks_bpf_runtime_probe(
     const struct bpf2socks_runtime_config *config,
-    const struct bpf2socks_policy_config *policy,
     char *message,
     size_t message_size);
 int bpf2socks_bpf_runtime_start(
     const struct bpf2socks_runtime_config *config,
-    const struct bpf2socks_policy_config *policy,
     struct bpf2socks_bpf_runtime *runtime);
-void bpf2socks_bpf_runtime_stop(struct bpf2socks_bpf_runtime *runtime);
+int bpf2socks_bpf_runtime_stop(struct bpf2socks_bpf_runtime *runtime);
 
 #endif

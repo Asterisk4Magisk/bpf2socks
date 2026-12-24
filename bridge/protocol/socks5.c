@@ -1,0 +1,261 @@
+// Copyright 2026, Asterisk4Magisk contributors
+// SPDX-License-Identifier: GPL-3.0
+
+#define _GNU_SOURCE
+
+#include "bridge/protocol/socks5.h"
+#include "core/socket_util.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+int bpf2socks_socks5_resolve_server(const char *host, uint16_t port, struct sockaddr_storage *addr, socklen_t *addr_len) {
+    if (host == NULL || addr == NULL || addr_len == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    char port_buf[16];
+    struct addrinfo hints;
+    struct addrinfo *result = NULL;
+    snprintf(port_buf, sizeof(port_buf), "%u", port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(host, port_buf, &hints, &result) != 0) return -1;
+
+    int rc = -1;
+    for (struct addrinfo *it = result; it != NULL; it = it->ai_next) {
+        if ((size_t)it->ai_addrlen > sizeof(*addr)) continue;
+        memset(addr, 0, sizeof(*addr));
+        memcpy(addr, it->ai_addr, it->ai_addrlen);
+        *addr_len = (socklen_t)it->ai_addrlen;
+        rc = 0;
+        break;
+    }
+    freeaddrinfo(result);
+    if (rc < 0) errno = ENOENT;
+    return rc;
+}
+
+int bpf2socks_socks5_connect_nonblock(
+    const struct sockaddr *addr,
+    socklen_t addr_len) {
+    if (addr == NULL || addr_len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = socket(addr->sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    bpf2socks_socket_tune_tcp_latency(fd, true);
+    if (bpf2socks_socket_connect(fd, addr, addr_len) == 0) return fd;
+    if (errno == EINPROGRESS) return fd;
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+}
+
+size_t bpf2socks_socks5_write_addr(uint8_t *out, size_t out_cap, const struct bpf2socks_sockaddr *addr) {
+    size_t addr_len = addr->family == AF_INET ? 4U : addr->family == AF_INET6 ? 16U : 0U;
+    if (addr_len == 0U) {
+        errno = EAFNOSUPPORT;
+        return 0U;
+    }
+    if (out_cap < 1U + addr_len + 2U) {
+        errno = ENOBUFS;
+        return 0U;
+    }
+    out[0] = addr->family == AF_INET ? 0x01 : 0x04;
+    memcpy(out + 1U, addr->addr, addr_len);
+    out[1U + addr_len] = (uint8_t)(addr->port >> 8);
+    out[2U + addr_len] = (uint8_t)(addr->port & 0xffU);
+    return 1U + addr_len + 2U;
+}
+
+size_t bpf2socks_socks5_reply_length(const uint8_t *reply, size_t len) {
+    if (len >= 2U && (reply[0] != 0x05 || reply[1] != 0x00)) return SIZE_MAX;
+    if (len < 4U) return 0U;
+    switch (reply[3]) {
+        case 0x01:
+            return 4U + 4U + 2U;
+        case 0x04:
+            return 4U + 16U + 2U;
+        case 0x03:
+            return len < 5U ? 0U : 4U + 1U + (size_t)reply[4] + 2U;
+        default:
+            return SIZE_MAX;
+    }
+}
+
+size_t bpf2socks_socks5_build_hello(uint8_t *out, size_t out_cap) {
+    if (out == NULL || out_cap < 3U) return 0U;
+    out[0] = 0x05;
+    out[1] = 0x01;
+    out[2] = 0x00;
+    return 3U;
+}
+
+int bpf2socks_socks5_parse_hello_reply(const uint8_t *reply, size_t len) {
+    if (reply == NULL || len < 2U) {
+        errno = EAGAIN;
+        return 1;
+    }
+    if (reply[0] != 0x05 || reply[1] != 0x00) return -1;
+    return 0;
+}
+
+size_t bpf2socks_socks5_build_udp_associate_request(uint8_t *out, size_t out_cap) {
+    if (out == NULL || out_cap < (4U + 16U + 2U)) return 0U;
+    struct bpf2socks_sockaddr any_addr;
+    memset(&any_addr, 0, sizeof(any_addr));
+    any_addr.family = AF_INET;
+    any_addr.port = 0;
+    size_t len = 0;
+    out[len++] = 0x05;
+    out[len++] = 0x03;
+    out[len++] = 0x00;
+    size_t addr_len = bpf2socks_socks5_write_addr(out + len, out_cap - len, &any_addr);
+    return addr_len == 0U ? 0U : len + addr_len;
+}
+
+size_t bpf2socks_socks5_build_connect_request(
+    uint8_t *out,
+    size_t out_cap,
+    const struct bpf2socks_sockaddr *dst) {
+    if (out == NULL || out_cap < 3U || dst == NULL) {
+        errno = EINVAL;
+        return 0U;
+    }
+    out[0] = 0x05;
+    out[1] = 0x01;
+    out[2] = 0x00;
+    size_t addr_len = bpf2socks_socks5_write_addr(out + 3U, out_cap - 3U, dst);
+    return addr_len == 0U ? 0U : 3U + addr_len;
+}
+
+int bpf2socks_socks5_parse_bound_addr(
+    const uint8_t *buf, size_t len, size_t *consumed,
+    struct sockaddr_storage *bound, socklen_t *bound_len) {
+    if (buf == NULL || consumed == NULL || bound == NULL || bound_len == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    *consumed = 0U;
+    if (len < 4U) {
+        errno = EAGAIN;
+        return 1;
+    }
+    if (buf[0] != 0x05 || buf[1] != 0x00) return -1;
+    memset(bound, 0, sizeof(*bound));
+    if (buf[3] == 0x01) {
+        if (len < 4U + 4U + 2U) {
+            errno = EAGAIN;
+            return 1;
+        }
+        struct sockaddr_in *addr = (struct sockaddr_in *)bound;
+        addr->sin_family = AF_INET;
+        memcpy(&addr->sin_addr, buf + 4U, 4);
+        memcpy(&addr->sin_port, buf + 8U, 2);
+        *bound_len = sizeof(*addr);
+        *consumed = 4U + 4U + 2U;
+        return 0;
+    }
+    if (buf[3] == 0x04) {
+        if (len < 4U + 16U + 2U) {
+            errno = EAGAIN;
+            return 1;
+        }
+        struct sockaddr_in6 *addr = (struct sockaddr_in6 *)bound;
+        addr->sin6_family = AF_INET6;
+        memcpy(&addr->sin6_addr, buf + 4U, 16);
+        memcpy(&addr->sin6_port, buf + 20U, 2);
+        *bound_len = sizeof(*addr);
+        *consumed = 4U + 16U + 2U;
+        return 0;
+    }
+    if (buf[3] == 0x03) {
+        if (len < 4U + 1U) {
+            errno = EAGAIN;
+            return 1;
+        }
+        uint8_t n = buf[4U];
+        if (n == 0U) return -1;
+        if (len < 4U + 1U + (size_t)n + 2U) {
+            errno = EAGAIN;
+            return 1;
+        }
+        char host[256];
+        memcpy(host, buf + 5U, n);
+        host[n] = '\0';
+        char port_buf[8];
+        uint16_t reply_port = ((uint16_t)buf[5U + n] << 8) | buf[6U + n];
+        snprintf(port_buf, sizeof(port_buf), "%u", reply_port);
+        struct addrinfo hints;
+        struct addrinfo *result = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_family = AF_UNSPEC;
+        if (getaddrinfo(host, port_buf, &hints, &result) != 0 || result == NULL) return -1;
+        if ((size_t)result->ai_addrlen > sizeof(*bound)) {
+            freeaddrinfo(result);
+            return -1;
+        }
+        memcpy(bound, result->ai_addr, result->ai_addrlen);
+        *bound_len = (socklen_t)result->ai_addrlen;
+        freeaddrinfo(result);
+        *consumed = 4U + 1U + (size_t)n + 2U;
+        return 0;
+    }
+    return -1;
+}
+
+int bpf2socks_socks5_replace_unspecified_relay(
+    const struct sockaddr *socks_addr,
+    struct sockaddr_storage *relay_addr,
+    socklen_t *relay_addr_len) {
+    if (socks_addr == NULL || relay_addr == NULL || relay_addr_len == NULL) return -1;
+    if (relay_addr->ss_family == AF_INET) {
+        struct sockaddr_in *relay4 = (struct sockaddr_in *)relay_addr;
+        if (relay4->sin_addr.s_addr != htonl(INADDR_ANY)) return 0;
+        if (socks_addr->sa_family != AF_INET) return 0;
+        const struct sockaddr_in *socks4 = (const struct sockaddr_in *)socks_addr;
+        relay4->sin_addr = socks4->sin_addr;
+        *relay_addr_len = sizeof(*relay4);
+        return 0;
+    }
+    if (relay_addr->ss_family == AF_INET6) {
+        struct sockaddr_in6 *relay6 = (struct sockaddr_in6 *)relay_addr;
+        if (!IN6_IS_ADDR_UNSPECIFIED(&relay6->sin6_addr)) return 0;
+        if (socks_addr->sa_family != AF_INET6) return 0;
+        const struct sockaddr_in6 *socks6 = (const struct sockaddr_in6 *)socks_addr;
+        relay6->sin6_addr = socks6->sin6_addr;
+        *relay_addr_len = sizeof(*relay6);
+    }
+    return 0;
+}
+
+/* The internal bridge uses authenticated PROXY v2, without a SOCKS handshake. */
+int bpf2socks_flow_sockaddr(const struct bpf2socks_sockaddr *a, struct sockaddr_storage *out) {
+    memset(out, 0, sizeof(*out));
+    if (a->family == AF_INET) {
+        struct sockaddr_in *v = (void *)out;
+        v->sin_family = AF_INET;
+        v->sin_port = htons(a->port);
+        memcpy(&v->sin_addr, a->addr, 4);
+    } else if (a->family == AF_INET6) {
+        struct sockaddr_in6 *v = (void *)out;
+        v->sin6_family = AF_INET6;
+        v->sin6_port = htons(a->port);
+        memcpy(&v->sin6_addr, a->addr, 16);
+    } else {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
+    return 0;
+}

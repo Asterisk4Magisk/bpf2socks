@@ -9,9 +9,7 @@
 #include <stdbool.h>
 
 /* Built-in defaults: global mode, the default token prefixes, this process's group bypassed. */
-void bpf2socks_config_defaults(
-    struct bpf2socks_runtime_config *config,
-    struct bpf2socks_policy_config *policy);
+void bpf2socks_config_defaults(struct bpf2socks_runtime_config *config);
 
 /*
  * Reads the JSON config at path over the defaults and clamps every tunable.
@@ -21,7 +19,6 @@ void bpf2socks_config_defaults(
 int bpf2socks_config_load(
     const char *path,
     bool dns_enhancement,
-    struct bpf2socks_runtime_config *config,
-    struct bpf2socks_policy_config *policy);
+    struct bpf2socks_runtime_config *config);
 
 #endif

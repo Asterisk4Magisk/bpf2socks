@@ -4,14 +4,12 @@
 #define _GNU_SOURCE
 
 #include "core/probe.h"
-#include "core/compat.h"
 #include "core/util.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -22,60 +20,6 @@ static void set_probe_message(char *message, size_t message_size, const char *fe
     if (message == NULL || message_size == 0U) return;
     snprintf(message, message_size, "%s is unavailable: errno=%d", feature, error);
 }
-
-static int probe_setsockopt(
-    const char *feature,
-    int family,
-    int type,
-    int protocol,
-    int level,
-    int optname,
-    int value,
-    char *message,
-    size_t message_size) {
-    int fd = socket(family, type | SOCK_CLOEXEC, protocol);
-    if (fd < 0) {
-        set_probe_message(message, message_size, feature, errno);
-        return -1;
-    }
-    int rc = setsockopt(fd, level, optname, &value, sizeof(value));
-    int saved = errno;
-    close(fd);
-    if (rc != 0) {
-        errno = saved;
-        set_probe_message(message, message_size, feature, errno);
-        return -1;
-    }
-    return 0;
-}
-
-int bpf2socks_probe_tcp_options(char *message, size_t message_size) {
-    if (message != NULL && message_size > 0U) message[0] = '\0';
-    if (probe_setsockopt(
-            "TCP_FASTOPEN_CONNECT",
-            AF_INET,
-            SOCK_STREAM,
-            0,
-            IPPROTO_TCP,
-            TCP_FASTOPEN_CONNECT,
-            1,
-            message,
-            message_size) < 0) {
-        return -1;
-    }
-    if (probe_setsockopt("TCP_FASTOPEN", AF_INET, SOCK_STREAM, 0, IPPROTO_TCP, TCP_FASTOPEN, 5, message, message_size) < 0) {
-        return -1;
-    }
-    if (probe_setsockopt("TCP_QUICKACK", AF_INET, SOCK_STREAM, 0, IPPROTO_TCP, TCP_QUICKACK, 1, message, message_size) < 0) {
-        return -1;
-    }
-    if (probe_setsockopt("TCP_CORK", AF_INET, SOCK_STREAM, 0, IPPROTO_TCP, TCP_CORK, 1, message, message_size) < 0) {
-        return -1;
-    }
-    if (message != NULL && message_size > 0U) snprintf(message, message_size, "ok");
-    return 0;
-}
-
 
 static void set_socket_timeout_1s(int fd) {
     struct timeval timeout;
@@ -141,11 +85,12 @@ int bpf2socks_probe_splice(char *message, size_t message_size) {
     }
 
     char payload = 'x';
-    if (send(client_fd, &payload, 1U, MSG_NOSIGNAL) != 1) {
-        set_probe_message(message, message_size, "splice probe send", errno);
+    ssize_t moved = send(client_fd, &payload, 1U, MSG_NOSIGNAL);
+    if (moved != 1) {
+        set_probe_message(message, message_size, "splice probe send", moved < 0 ? errno : EIO);
         goto done;
     }
-    ssize_t moved = splice(
+    moved = splice(
         accepted_fd,
         NULL,
         pipe_fds[1],
@@ -168,8 +113,9 @@ int bpf2socks_probe_splice(char *message, size_t message_size) {
         goto done;
     }
     char reply = '\0';
-    if (recv(client_fd, &reply, 1U, MSG_WAITALL) != 1 || reply != payload) {
-        set_probe_message(message, message_size, "splice probe recv", errno != 0 ? errno : EIO);
+    moved = recv(client_fd, &reply, 1U, MSG_WAITALL);
+    if (moved != 1 || reply != payload) {
+        set_probe_message(message, message_size, "splice probe recv", moved < 0 ? errno : EIO);
         goto done;
     }
 

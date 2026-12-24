@@ -6,11 +6,7 @@
 
 #include <stddef.h>
 
-/*
- * Kernel capability probes run before any BPF state is touched. Each returns
- * 0 with "ok" in message, or -1 with the unavailable feature in message.
- */
+/* Verify the required splice relay before touching any BPF state. */
 int bpf2socks_probe_splice(char *message, size_t message_size);
-int bpf2socks_probe_tcp_options(char *message, size_t message_size);
 
 #endif

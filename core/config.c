@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "core/config.h"
-#include "bpf/policy.h"
+#include "core/interface_selector.h"
 #include "bpf2socks.h"
 #include "core/json.h"
 #include "core/log.h"
 #include "core/token.h"
 
-#include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,24 +18,13 @@ static bool env_bool_enabled(const char *key) {
     return value != NULL && (strcmp(value, "1") == 0 || strcmp(value, "true") == 0 || strcmp(value, "TRUE") == 0);
 }
 
-static void init_runtime_config_defaults(struct bpf2socks_runtime_config *config) {
+void bpf2socks_config_defaults(struct bpf2socks_runtime_config *config) {
     memset(config, 0, sizeof(*config));
-    config->token_map_fd = -1;
-    config->reuseport_tcp4_map_fd = -1;
-    config->reuseport_udp4_map_fd = -1;
-    config->reuseport_tcp6_map_fd = -1;
-    config->reuseport_udp6_map_fd = -1;
-    config->reuseport_prog_fd = -1;
-    (void)bpf2socks_token_prefix_parse4(
-        BPF2SOCKS_DEFAULT_TOKEN_IPV4_PREFIX,
-        config->token_ipv4_prefix,
-        &config->token_ipv4_prefix_bits);
-    (void)bpf2socks_token_prefix_parse6(
-        BPF2SOCKS_DEFAULT_TOKEN_IPV6_PREFIX,
-        config->token_ipv6_prefix,
-        &config->token_ipv6_prefix_bits);
+    config->policy.mode = BPF2SOCKS_MODE_GLOBAL;
+    config->policy.self_bypass_gid = (uint32_t)getegid();
+    (void)bpf2socks_token_prefix_parse4(BPF2SOCKS_DEFAULT_TOKEN_IPV4_PREFIX, config->token_ipv4_prefix);
+    (void)bpf2socks_token_prefix_parse6(BPF2SOCKS_DEFAULT_TOKEN_IPV6_PREFIX, config->token_ipv6_prefix);
     snprintf(config->cgroup_path, sizeof(config->cgroup_path), "%s", BPF2SOCKS_DEFAULT_CGROUP_PATH);
-    config->worker_count = 0U;
     config->tcp_buffer_size = BPF2SOCKS_DEFAULT_TCP_BUFFER_SIZE;
     config->max_tcp_sessions = BPF2SOCKS_DEFAULT_MAX_TCP_SESSIONS;
     config->connect_timeout_milliseconds = BPF2SOCKS_DEFAULT_CONNECT_TIMEOUT_MILLISECONDS;
@@ -48,13 +36,6 @@ static void init_runtime_config_defaults(struct bpf2socks_runtime_config *config
     config->udp_idle_timeout_milliseconds = BPF2SOCKS_DEFAULT_UDP_IDLE_TIMEOUT_MILLISECONDS;
     config->max_udp_pending_bytes = BPF2SOCKS_DEFAULT_MAX_UDP_PENDING_BYTES;
     config->dns_transaction_timeout_milliseconds = BPF2SOCKS_DEFAULT_DNS_TRANSACTION_TIMEOUT_MILLISECONDS;
-}
-
-static void init_policy_config_defaults(struct bpf2socks_policy_config *policy) {
-    memset(policy, 0, sizeof(*policy));
-    policy->mode = BPF2SOCKS_MODE_GLOBAL;
-    policy->self_bypass_gid_enabled = true;
-    policy->self_bypass_gid = (uint32_t)getegid();
 }
 
 static uint32_t auto_worker_count(void) {
@@ -133,36 +114,67 @@ static bool check_field(bool valid, const char *key) {
 }
 
 /* An absent optional field keeps its default; a malformed or out-of-range one fails the config. */
-static bool read_uint_field(const char *json, const char *key, uint32_t max_value, uint32_t *value) {
+static bool read_uint_field(
+    const struct bpf2socks_json_object *json, const char *key, uint32_t max_value, uint32_t *value) {
     return check_field(bpf2socks_json_uint_field(json, key, max_value, value), key);
 }
 
+static bool read_bool_field(const struct bpf2socks_json_object *json, const char *key, bool *value) {
+    return check_field(bpf2socks_json_bool_field(json, key, value), key);
+}
+
 /* A value that does not fit is rejected rather than truncated into another path or address. */
-static bool read_string_field(const char *json, const char *key, bool required, char *out, size_t out_size) {
+static bool read_string_field(
+    const struct bpf2socks_json_object *json, const char *key, bool required, char *out, size_t out_size) {
     if (!required && !bpf2socks_json_has_key(json, key)) return true;
     return check_field(bpf2socks_json_string(json, key, out, out_size), key);
 }
 
-void bpf2socks_config_defaults(
-    struct bpf2socks_runtime_config *config,
-    struct bpf2socks_policy_config *policy) {
-    init_runtime_config_defaults(config);
-    init_policy_config_defaults(policy);
+static bool read_interfaces(
+    const struct bpf2socks_json_object *json, const char *key,
+    char interfaces[][BPF2SOCKS_MAX_INTERFACE_NAME_LEN], size_t *count) {
+    if (!check_field(bpf2socks_json_string_array(json, key, (char *)interfaces,
+            BPF2SOCKS_MAX_INTERFACE_NAME_LEN, count, BPF2SOCKS_MAX_INTERFACES), key)) return false;
+    for (size_t i = 0; i < *count; ++i) {
+        if (!bpf2socks_interface_selector_valid(interfaces[i])) {
+            bpf2socks_log("invalid interface selector in %s: %s", key, interfaces[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool read_cidrs(
+    const struct bpf2socks_json_object *json, const char *key,
+    char cidrs[][BPF2SOCKS_MAX_CIDR_TEXT_LEN], size_t *count) {
+    return check_field(bpf2socks_json_string_array(json, key, (char *)cidrs,
+        BPF2SOCKS_MAX_CIDR_TEXT_LEN, count, BPF2SOCKS_MAX_POLICY_CIDRS), key);
 }
 
 int bpf2socks_config_load(
     const char *path,
     bool dns_enhancement,
-    struct bpf2socks_runtime_config *config,
-    struct bpf2socks_policy_config *policy) {
-    bpf2socks_config_defaults(config, policy);
-    char *json = bpf2socks_json_read_file(path);
-    if (json == NULL) {
+    struct bpf2socks_runtime_config *config) {
+    bpf2socks_config_defaults(config);
+    struct bpf2socks_policy_config *policy = &config->policy;
+    char *text = bpf2socks_json_read_file(path);
+    if (text == NULL) {
         bpf2socks_log("failed to read config: %s", path);
         return -1;
     }
 
-    bool ok = true;
+    struct bpf2socks_json_object root = {0}, nested = {0};
+    const struct bpf2socks_json_object *json = &root, *policy_json = &nested;
+    bool ok = bpf2socks_json_parse(text, &root, "policy", &nested);
+    if (!ok) goto done;
+    if (bpf2socks_json_has_key(json, "mode") || bpf2socks_json_has_key(json, "uids") ||
+        bpf2socks_json_has_key(json, "bypassUids") || bpf2socks_json_has_key(json, "bypassDirectCidrs") ||
+        bpf2socks_json_has_key(json, "directCidrPathV4") || bpf2socks_json_has_key(json, "directCidrPathV6")) {
+        bpf2socks_log("expected policy settings inside the policy object");
+        ok = false;
+        goto done;
+    }
+
     ok = read_string_field(json, "socksHost", true, config->socks_host, sizeof(config->socks_host)) && ok;
     ok = read_string_field(json, "flowMetadataToken", false, config->flow_metadata_token,
              sizeof(config->flow_metadata_token)) &&
@@ -184,29 +196,18 @@ int bpf2socks_config_load(
     if (config->cgroup_path[0] == '\0') {
         snprintf(config->cgroup_path, sizeof(config->cgroup_path), "%s", BPF2SOCKS_DEFAULT_CGROUP_PATH);
     }
-    config->enable_ipv6 = bpf2socks_json_bool(json, "enableIpv6", false);
-    config->enable_dns_hijack = bpf2socks_json_bool(json, "enableDnsHijack", false);
-    config->debug_stats =
-        bpf2socks_json_bool(json, "debugStats", false) || env_bool_enabled("BPF2SOCKS_DEBUG_STATS");
-    char token_ipv4_prefix[INET_ADDRSTRLEN + 4U] = "";
-    ok = read_string_field(json, "tokenIpv4Prefix", false, token_ipv4_prefix, sizeof(token_ipv4_prefix)) && ok;
-    if (bpf2socks_json_has_key(json, "tokenIpv4Prefix") &&
-        bpf2socks_token_prefix_parse4(
-            token_ipv4_prefix,
-            config->token_ipv4_prefix,
-            &config->token_ipv4_prefix_bits) < 0) {
-        bpf2socks_log("invalid IPv4 token prefix: %s", token_ipv4_prefix);
-        ok = false;
+    ok = read_bool_field(json, "enableIpv6", &policy->enable_ipv6) && ok;
+    ok = read_bool_field(json, "enableDnsHijack", &policy->enable_dns_hijack) && ok;
+    ok = read_bool_field(json, "debugStats", &config->debug_stats) && ok;
+    config->debug_stats = config->debug_stats || env_bool_enabled("BPF2SOCKS_DEBUG_STATS");
+    char prefix[128];
+    if (bpf2socks_json_has_key(json, "tokenIpv4Prefix")) {
+        ok = check_field(bpf2socks_json_string(json, "tokenIpv4Prefix", prefix, sizeof(prefix)) &&
+            bpf2socks_token_prefix_parse4(prefix, config->token_ipv4_prefix) == 0, "tokenIpv4Prefix") && ok;
     }
-    char token_ipv6_prefix[128] = "";
-    ok = read_string_field(json, "tokenIpv6Prefix", false, token_ipv6_prefix, sizeof(token_ipv6_prefix)) && ok;
-    if (bpf2socks_json_has_key(json, "tokenIpv6Prefix") &&
-        bpf2socks_token_prefix_parse6(
-            token_ipv6_prefix,
-            config->token_ipv6_prefix,
-            &config->token_ipv6_prefix_bits) < 0) {
-        bpf2socks_log("invalid IPv6 token prefix: %s", token_ipv6_prefix);
-        ok = false;
+    if (bpf2socks_json_has_key(json, "tokenIpv6Prefix")) {
+        ok = check_field(bpf2socks_json_string(json, "tokenIpv6Prefix", prefix, sizeof(prefix)) &&
+            bpf2socks_token_prefix_parse6(prefix, config->token_ipv6_prefix) == 0, "tokenIpv6Prefix") && ok;
     }
     ok = read_uint_field(json, "workerCount", UINT32_MAX, &config->worker_count) && ok;
     ok = read_uint_field(json, "tcpBufferSize", UINT32_MAX, &config->tcp_buffer_size) && ok;
@@ -228,14 +229,10 @@ int bpf2socks_config_load(
         &config->dns_transaction_timeout_milliseconds) && ok;
     normalize_runtime_tunables(config);
 
-    const char *policy_object = bpf2socks_json_object(json, "policy");
-    const char *policy_json = policy_object != NULL ? policy_object : json;
     ok = read_uint_field(policy_json, "mode", BPF2SOCKS_MODE_GLOBAL, &policy->mode) && ok;
-    policy->bypass_direct_cidrs = bpf2socks_json_bool(policy_json, "bypassDirectCidrs", false);
-    policy->enable_ipv6 = config->enable_ipv6;
-    policy->enable_dns_hijack = config->enable_dns_hijack;
+    ok = read_bool_field(policy_json, "bypassDirectCidrs", &policy->bypass_direct_cidrs) && ok;
     policy->enable_dns_enhancement = dns_enhancement;
-    if (dns_enhancement && !config->enable_dns_hijack) {
+    if (dns_enhancement && !policy->enable_dns_hijack) {
         bpf2socks_log("DNS enhancement requires DNS interception");
         ok = false;
     }
@@ -251,93 +248,28 @@ int bpf2socks_config_load(
         false,
         policy->direct_cidr_path_v6,
         sizeof(policy->direct_cidr_path_v6)) && ok;
-    ok = check_field(
-        bpf2socks_json_uint_array(
-            policy_json,
-            "uids",
-            policy->uids,
-            &policy->uid_count,
-            BPF2SOCKS_MAX_UIDS),
-        "uids") && ok;
-    ok = check_field(
-        bpf2socks_json_uint_array(
-            policy_json,
-            "bypassUids",
-            policy->bypass_uids,
-            &policy->bypass_uid_count,
-            BPF2SOCKS_MAX_UIDS),
-        "bypassUids") && ok;
-    /* Hotspot TC filters are attached by the supervisor; only their presence matters here. */
-    char hotspot_interfaces[BPF2SOCKS_MAX_INTERFACES][BPF2SOCKS_MAX_INTERFACE_NAME_LEN];
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "hotspotInterfaces",
-            (char *)hotspot_interfaces,
-            BPF2SOCKS_MAX_INTERFACE_NAME_LEN,
-            &policy->hotspot_interface_count,
-            BPF2SOCKS_MAX_INTERFACES),
-        "hotspotInterfaces") && ok;
-    for (size_t index = 0U; index < policy->hotspot_interface_count; ++index) {
-        if (!bpf2socks_interface_selector_valid(hotspot_interfaces[index])) {
-            bpf2socks_log("invalid hotspot interface selector: %s", hotspot_interfaces[index]);
-            ok = false;
-        }
-    }
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "ignoredInterfaces",
-            (char *)policy->ignored_interfaces,
-            BPF2SOCKS_MAX_INTERFACE_NAME_LEN,
-            &policy->ignored_interface_count,
-            BPF2SOCKS_MAX_INTERFACES),
-        "ignoredInterfaces") && ok;
-    for (size_t index = 0U; index < policy->ignored_interface_count; ++index) {
-        if (!bpf2socks_interface_selector_valid(policy->ignored_interfaces[index])) {
-            bpf2socks_log("invalid ignored interface selector: %s",
-                policy->ignored_interfaces[index]);
-            ok = false;
-        }
-    }
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "proxyPrivateCidrsV4",
-            (char *)policy->proxy_private_cidrs_v4,
-            BPF2SOCKS_MAX_CIDR_TEXT_LEN,
-            &policy->proxy_private_cidr_v4_count,
-            BPF2SOCKS_MAX_POLICY_CIDRS),
-        "proxyPrivateCidrsV4") && ok;
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "bypassPrivateCidrsV4",
-            (char *)policy->bypass_private_cidrs_v4,
-            BPF2SOCKS_MAX_CIDR_TEXT_LEN,
-            &policy->bypass_private_cidr_v4_count,
-            BPF2SOCKS_MAX_POLICY_CIDRS),
-        "bypassPrivateCidrsV4") && ok;
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "proxyPrivateCidrsV6",
-            (char *)policy->proxy_private_cidrs_v6,
-            BPF2SOCKS_MAX_CIDR_TEXT_LEN,
-            &policy->proxy_private_cidr_v6_count,
-            BPF2SOCKS_MAX_POLICY_CIDRS),
-        "proxyPrivateCidrsV6") && ok;
-    ok = check_field(
-        bpf2socks_json_string_array(
-            json,
-            "bypassPrivateCidrsV6",
-            (char *)policy->bypass_private_cidrs_v6,
-            BPF2SOCKS_MAX_CIDR_TEXT_LEN,
-            &policy->bypass_private_cidr_v6_count,
-            BPF2SOCKS_MAX_POLICY_CIDRS),
-        "bypassPrivateCidrsV6") && ok;
+    ok = check_field(bpf2socks_json_uint_array(policy_json, "uids",
+        policy->uids, &policy->uid_count, BPF2SOCKS_MAX_UIDS), "uids") && ok;
+    ok = check_field(bpf2socks_json_uint_array(policy_json, "bypassUids",
+        policy->bypass_uids, &policy->bypass_uid_count, BPF2SOCKS_MAX_UIDS), "bypassUids") && ok;
 
-    free(json);
+    /* The supervisor attaches hotspot TC filters. Only their presence matters here. */
+    char hotspot_interfaces[BPF2SOCKS_MAX_INTERFACES][BPF2SOCKS_MAX_INTERFACE_NAME_LEN];
+    ok = read_interfaces(json, "hotspotInterfaces", hotspot_interfaces, &policy->hotspot_interface_count) && ok;
+    ok = read_interfaces(json, "ignoredInterfaces", policy->ignored_interfaces, &policy->ignored_interface_count) && ok;
+    ok = read_cidrs(json, "proxyPrivateCidrsV4",
+        policy->proxy_private_cidrs_v4, &policy->proxy_private_cidr_v4_count) && ok;
+    ok = read_cidrs(json, "bypassPrivateCidrsV4",
+        policy->bypass_private_cidrs_v4, &policy->bypass_private_cidr_v4_count) && ok;
+    ok = read_cidrs(json, "proxyPrivateCidrsV6",
+        policy->proxy_private_cidrs_v6, &policy->proxy_private_cidr_v6_count) && ok;
+    ok = read_cidrs(json, "bypassPrivateCidrsV6",
+        policy->bypass_private_cidrs_v6, &policy->bypass_private_cidr_v6_count) && ok;
+
+done:
+    free(nested.fields);
+    free(root.fields);
+    free(text);
     if (!ok || config->socks_port == 0U || config->listen_port == 0U) {
         bpf2socks_log("invalid config: %s", path);
         return -1;

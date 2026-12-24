@@ -5,14 +5,14 @@
 #include "bpf/reuseport.h"
 #include "bpf2socks.h"
 #include "bridge/internal.h"
-#include "bridge/socks5.h"
-#include "bridge/udp_budget.h"
-#include "bridge/udp_relay_registry.h"
-#include "core/compat.h"
+#include "bridge/protocol/socks5.h"
+#include "bridge/udp/budget.h"
+#include "bridge/udp/relay_registry.h"
 #include "core/log.h"
 #include "core/resource_limits.h"
 #include "core/socket_util.h"
 #include "core/stop_event.h"
+#include "core/util.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -27,204 +27,111 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-struct bridge_thread_args {
+struct bridge_thread {
+    pthread_t thread;
     struct bpf2socks_bridge_worker *worker;
     bool udp;
-    int *result;
+    bool started;
+    int result;
 };
 
 struct bridge_worker_threads {
-    pthread_t tcp_thread;
-    pthread_t udp_thread;
-    bool tcp_started;
-    bool udp_started;
-    int tcp_result;
-    int udp_result;
+    struct bridge_thread tcp;
+    struct bridge_thread udp;
 };
 
-static int bind_tcp4_listener(const struct bpf2socks_runtime_config *config) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
+static int configure_udp_listener(int fd, int family, const struct bpf2socks_runtime_config *config) {
+    uint32_t buffer = bpf2socks_socket_clamp_buffer(
+        config->udp_socket_buffer_size, BPF2SOCKS_DEFAULT_UDP_SOCKET_BUFFER_SIZE);
+    bpf2socks_socket_tune_buffers(fd, buffer, buffer);
     int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-    bpf2socks_socket_tune_tcp_buffers(fd, config);
-    bpf2socks_socket_enable_fastopen_listener(fd);
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(config->listen_port);
-    if (inet_pton(AF_INET, config->listen_host, &addr.sin_addr) != 1) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-    }
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(fd, 4096) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
+    if (family == AF_INET) return setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT, &one, sizeof(one)) != 0) return -1;
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one));
 }
 
-static int bind_tcp6_listener(const struct bpf2socks_runtime_config *config) {
-    int fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+static int bind_listener(const struct bpf2socks_runtime_config *config, int family, int type) {
+    union {
+        struct sockaddr_in v4;
+        struct sockaddr_in6 v6;
+    } addr = {0};
+    socklen_t length;
+    if (family == AF_INET) {
+        addr.v4.sin_family = AF_INET;
+        addr.v4.sin_port = htons(config->listen_port);
+        if (inet_pton(AF_INET, config->listen_host, &addr.v4.sin_addr) != 1) {
+            errno = EINVAL;
+            return -1;
+        }
+        length = sizeof(addr.v4);
+    } else {
+        addr.v6.sin6_family = AF_INET6;
+        addr.v6.sin6_port = htons(config->listen_port);
+        addr.v6.sin6_addr = in6addr_any;
+        length = sizeof(addr.v6);
+    }
+
+    int saved_errno;
+    int fd = socket(family, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     int one = 1;
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-    bpf2socks_socket_tune_tcp_buffers(fd, config);
-    bpf2socks_socket_enable_fastopen_listener(fd);
-    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
-    struct sockaddr_in6 addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_port = htons(config->listen_port);
-    addr.sin6_addr = in6addr_any;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-        listen(fd, 4096) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
+    if (family == AF_INET6) (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    if (type == SOCK_STREAM) {
+        bpf2socks_socket_tune_tcp_buffers(fd, config);
+        bpf2socks_socket_enable_fastopen_listener(fd);
+    } else if (configure_udp_listener(fd, family, config) != 0) {
+        goto fail;
     }
+    if (bind(fd, (struct sockaddr *)&addr, length) != 0) goto fail;
+    if (type == SOCK_STREAM && listen(fd, 4096) != 0) goto fail;
     return fd;
-}
 
-static int bind_udp4_listener(const struct bpf2socks_runtime_config *config) {
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-    uint32_t udp_buffer = bpf2socks_socket_clamp_buffer(
-        config->udp_socket_buffer_size,
-        BPF2SOCKS_DEFAULT_UDP_SOCKET_BUFFER_SIZE);
-    bpf2socks_socket_tune_buffers(fd, udp_buffer, udp_buffer);
-    if (setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    (void)setsockopt(fd, IPPROTO_IP, IP_RECVORIGDSTADDR, &one, sizeof(one));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(config->listen_port);
-    if (inet_pton(AF_INET, config->listen_host, &addr.sin_addr) != 1) {
-        close(fd);
-        errno = EINVAL;
-        return -1;
-    }
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
-
-static int bind_udp6_listener(const struct bpf2socks_runtime_config *config) {
-    int fd = socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    int one = 1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-    uint32_t udp_buffer = bpf2socks_socket_clamp_buffer(
-        config->udp_socket_buffer_size,
-        BPF2SOCKS_DEFAULT_UDP_SOCKET_BUFFER_SIZE);
-    bpf2socks_socket_tune_buffers(fd, udp_buffer, udp_buffer);
-    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
-    if (setsockopt(fd, IPPROTO_IPV6, IPV6_TRANSPARENT, &one, sizeof(one)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    if (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof(one)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, &one, sizeof(one));
-    struct sockaddr_in6 addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_port = htons(config->listen_port);
-    addr.sin6_addr = in6addr_any;
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int saved = errno;
-        close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
+fail:
+    saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return -1;
 }
 
 static void *bridge_worker_thread(void *arg) {
-    struct bridge_thread_args *thread_args = arg;
-    if (thread_args == NULL) return NULL;
-    struct bpf2socks_bridge_worker *worker = thread_args->worker;
-    bool udp = thread_args->udp;
-    int *result = thread_args->result;
-    free(thread_args);
-    *result = udp
-        ? bpf2socks_bridge_udp_run(worker)
-        : bpf2socks_bridge_tcp_run(worker);
-    if (*result != 0) bpf2socks_stop_request();
+    struct bridge_thread *thread = arg;
+    thread->result = thread->udp
+        ? bpf2socks_bridge_udp_run(thread->worker)
+        : bpf2socks_bridge_tcp_run(thread->worker);
+    if (thread->result != 0) bpf2socks_stop_request();
     return NULL;
 }
 
 static int start_worker_thread(
+    struct bridge_thread *thread,
     struct bpf2socks_bridge_worker *worker,
-    bool udp,
-    pthread_t *thread,
-    int *result) {
-    struct bridge_thread_args *args = malloc(sizeof(*args));
-    if (args == NULL) return -1;
-    args->worker = worker;
-    args->udp = udp;
-    args->result = result;
-    *result = -1;
-    int rc = pthread_create(thread, NULL, bridge_worker_thread, args);
+    bool udp) {
+    thread->worker = worker;
+    thread->udp = udp;
+    thread->result = -1;
+    int rc = pthread_create(&thread->thread, NULL, bridge_worker_thread, thread);
     if (rc != 0) {
-        free(args);
         errno = rc;
         return -1;
     }
+    thread->started = true;
     return 0;
 }
 
-static void close_worker_sockets(struct bpf2socks_bridge_worker *worker) {
-    if (worker == NULL) return;
-    if (worker->tcp4_listener_fd >= 0) {
-        close(worker->tcp4_listener_fd);
-        worker->tcp4_listener_fd = -1;
-    }
-    if (worker->tcp6_listener_fd >= 0) {
-        close(worker->tcp6_listener_fd);
-        worker->tcp6_listener_fd = -1;
-    }
-    if (worker->udp4_listener_fd >= 0) {
-        close(worker->udp4_listener_fd);
-        worker->udp4_listener_fd = -1;
-    }
-    if (worker->udp6_listener_fd >= 0) {
-        close(worker->udp6_listener_fd);
-        worker->udp6_listener_fd = -1;
-    }
+static void join_worker_thread(struct bridge_thread *thread, int *result) {
+    if (!thread->started) return;
+    pthread_join(thread->thread, NULL);
+    if (thread->result != 0) *result = -1;
 }
 
 static void close_workers(struct bpf2socks_bridge_worker *workers, uint32_t worker_count) {
-    if (workers == NULL) return;
     for (uint32_t i = 0; i < worker_count; ++i) {
-        close_worker_sockets(&workers[i]);
+        bpf2socks_close_fd(&workers[i].tcp4_listener_fd);
+        bpf2socks_close_fd(&workers[i].tcp6_listener_fd);
+        bpf2socks_close_fd(&workers[i].udp4_listener_fd);
+        bpf2socks_close_fd(&workers[i].udp6_listener_fd);
     }
 }
 
@@ -267,14 +174,16 @@ static struct bpf2socks_bridge_worker *alloc_workers(uint32_t worker_count) {
     return memory;
 }
 
-int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const char *pid_path) {
-    if (config == NULL || config->worker_count == 0U || config->worker_count > BPF2SOCKS_MAX_WORKER_COUNT) {
+int bpf2socks_bridge_run(
+    const struct bpf2socks_runtime_config *config,
+    const struct bpf2socks_bpf_runtime *runtime,
+    const char *pid_path) {
+    if (config == NULL || runtime == NULL || config->worker_count == 0U || config->worker_count > BPF2SOCKS_MAX_WORKER_COUNT) {
         errno = EINVAL;
         return -1;
     }
     uint32_t worker_count = config->worker_count;
     struct bpf2socks_udp_budget udp_pending_budget;
-    bpf2socks_udp_budget_init(&udp_pending_budget, config->max_udp_pending_bytes);
     struct bpf2socks_tcp_budget tcp_session_budget;
     tcp_session_budget.cap = config->max_tcp_sessions;
     atomic_init(&tcp_session_budget.used, 0U);
@@ -298,12 +207,16 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
     bool want_stats = config->debug_stats && pid_file_enabled(pid_path);
     bool stats_started = false;
     bool pid_file_written = false;
+    uint32_t initialized = 0U;
+    if (bpf2socks_udp_budget_init(&udp_pending_budget, config->max_udp_pending_bytes, worker_count) < 0) goto done;
     for (uint32_t i = 0; i < worker_count; ++i) {
         workers[i].id = i;
         workers[i].tcp4_listener_fd = -1;
         workers[i].tcp6_listener_fd = -1;
         workers[i].udp4_listener_fd = -1;
         workers[i].udp6_listener_fd = -1;
+        ++initialized;
+        workers[i].token_map_fd = runtime->token_map_fd;
         workers[i].epoll_fd = -1;
         workers[i].socks_addr = socks_addr;
         workers[i].socks_addr_len = socks_addr_len;
@@ -317,53 +230,47 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
             int mutex_result = pthread_mutex_init(&workers[i].stats_snapshot_mutex, NULL);
             if (mutex_result != 0) {
                 errno = mutex_result;
-                bpf2socks_stop_request();
                 goto done;
             }
             workers[i].stats_snapshot_mutex_initialized = true;
         }
 
-        workers[i].udp4_listener_fd = bind_udp4_listener(config);
+        workers[i].udp4_listener_fd = bind_listener(config, AF_INET, SOCK_DGRAM);
         if (workers[i].udp4_listener_fd < 0) {
             bpf2socks_log("failed to bind UDP4 listener for worker %u: errno=%d", i, errno);
-            bpf2socks_stop_request();
             goto done;
         }
 
-        if (config->enable_ipv6 || config->enable_dns_hijack) {
-            workers[i].udp6_listener_fd = bind_udp6_listener(config);
+        if (bpf2socks_needs_ipv6(config)) {
+            workers[i].udp6_listener_fd = bind_listener(config, AF_INET6, SOCK_DGRAM);
             if (workers[i].udp6_listener_fd < 0) {
                 bpf2socks_log("failed to bind UDP6 listener for worker %u: errno=%d", i, errno);
-                bpf2socks_stop_request();
                 goto done;
             }
         }
 
-        workers[i].tcp4_listener_fd = bind_tcp4_listener(config);
+        workers[i].tcp4_listener_fd = bind_listener(config, AF_INET, SOCK_STREAM);
         if (workers[i].tcp4_listener_fd < 0) {
             bpf2socks_log("failed to bind TCP4 listener for worker %u: errno=%d", i, errno);
-            bpf2socks_stop_request();
             goto done;
         }
 
-        if (config->enable_ipv6 || config->enable_dns_hijack) {
-            workers[i].tcp6_listener_fd = bind_tcp6_listener(config);
+        if (bpf2socks_needs_ipv6(config)) {
+            workers[i].tcp6_listener_fd = bind_listener(config, AF_INET6, SOCK_STREAM);
             if (workers[i].tcp6_listener_fd < 0) {
                 bpf2socks_log("failed to bind TCP6 listener for worker %u: errno=%d", i, errno);
-                bpf2socks_stop_request();
                 goto done;
             }
         }
 
         if (bpf2socks_reuseport_register_worker(
-                config,
+                runtime,
                 workers[i].id,
                 workers[i].tcp4_listener_fd,
                 workers[i].udp4_listener_fd,
                 workers[i].tcp6_listener_fd,
                 workers[i].udp6_listener_fd) < 0) {
             bpf2socks_log("failed to register reuseport sockets for worker %u: errno=%d", i, errno);
-            bpf2socks_stop_request();
             goto done;
         }
     }
@@ -374,20 +281,12 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
     }
 
     for (uint32_t i = 0; i < worker_count; ++i) {
-        if (start_worker_thread(
-                &workers[i], false, &threads[i].tcp_thread, &threads[i].tcp_result) == 0) {
-            threads[i].tcp_started = true;
-        } else {
+        if (start_worker_thread(&threads[i].tcp, &workers[i], false) != 0) {
             bpf2socks_log("failed to start TCP worker %u: errno=%d", i, errno);
-            bpf2socks_stop_request();
             goto done;
         }
-        if (start_worker_thread(
-                &workers[i], true, &threads[i].udp_thread, &threads[i].udp_result) == 0) {
-            threads[i].udp_started = true;
-        } else {
+        if (start_worker_thread(&threads[i].udp, &workers[i], true) != 0) {
             bpf2socks_log("failed to start UDP worker %u: errno=%d", i, errno);
-            bpf2socks_stop_request();
             goto done;
         }
     }
@@ -395,7 +294,6 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
     if (pid_file_enabled(pid_path)) {
         if (write_pid_file(pid_path) < 0) {
             bpf2socks_log("failed to write PID file: errno=%d", errno);
-            bpf2socks_stop_request();
             goto done;
         }
         pid_file_written = true;
@@ -404,22 +302,14 @@ int bpf2socks_bridge_run(const struct bpf2socks_runtime_config *config, const ch
     result = 0;
 
 done:
-    for (uint32_t i = 0; i < worker_count; ++i) {
-        if (threads[i].tcp_started) {
-            pthread_join(threads[i].tcp_thread, NULL);
-            if (threads[i].tcp_result != 0) result = -1;
-        }
-    }
+    if (result != 0) bpf2socks_stop_request();
+    for (uint32_t i = 0; i < initialized; ++i) join_worker_thread(&threads[i].tcp, &result);
     bpf2socks_stop_request();
-    for (uint32_t i = 0; i < worker_count; ++i) {
-        if (threads[i].udp_started) {
-            pthread_join(threads[i].udp_thread, NULL);
-            if (threads[i].udp_result != 0) result = -1;
-        }
-    }
+    for (uint32_t i = 0; i < initialized; ++i) join_worker_thread(&threads[i].udp, &result);
     if (stats_started) bpf2socks_bridge_stats_finish(stats_thread);
-    close_workers(workers, worker_count);
-    destroy_worker_stats_snapshot_mutexes(workers, worker_count);
+    bpf2socks_udp_budget_destroy(&udp_pending_budget);
+    close_workers(workers, initialized);
+    destroy_worker_stats_snapshot_mutexes(workers, initialized);
     free(threads);
     free(workers);
     free(udp_relay_registry);

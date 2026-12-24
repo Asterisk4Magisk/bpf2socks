@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <sys/resource.h>
 
 #define BPF2SOCKS_TCP_FDS_PER_SESSION 6ULL

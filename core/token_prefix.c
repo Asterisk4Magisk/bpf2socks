@@ -11,39 +11,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-uint32_t bpf2socks_token_prefix_host_mask4(uint32_t prefix_bits) {
-    if (prefix_bits > 32U) return 0U;
-    if (prefix_bits == 0U) return UINT32_MAX;
-    if (prefix_bits == 32U) return 0U;
-    return UINT32_MAX >> prefix_bits;
-}
-
-uint32_t bpf2socks_token_prefix_imm4(const uint8_t prefix[4], uint32_t prefix_bits) {
-    if (prefix == NULL || prefix_bits > 32U) return 0U;
-    uint32_t addr_net = 0U;
+uint32_t bpf2socks_token_prefix_imm4(const uint8_t prefix[4]) {
+    uint32_t addr_net;
     memcpy(&addr_net, prefix, sizeof(addr_net));
-    return ntohl(addr_net) & ~bpf2socks_token_prefix_host_mask4(prefix_bits);
+    return ntohl(addr_net);
 }
 
-bool bpf2socks_token_prefix_match4(
-    uint32_t addr_net,
-    const uint8_t prefix[4],
-    uint32_t prefix_bits) {
-    if (prefix == NULL || prefix_bits > 32U) return false;
-    uint32_t prefix_net = 0U;
-    memcpy(&prefix_net, prefix, sizeof(prefix_net));
-    uint32_t mask = ~bpf2socks_token_prefix_host_mask4(prefix_bits);
-    return (ntohl(addr_net) & mask) == (ntohl(prefix_net) & mask);
-}
-
-int bpf2socks_token_prefix_parse4(
-    const char *text,
-    uint8_t out[4],
-    uint32_t *prefix_bits) {
-    if (text == NULL || out == NULL || prefix_bits == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
+int bpf2socks_token_prefix_parse4(const char *text, uint8_t out[4]) {
     const char *slash = strchr(text, '/');
     if (slash == NULL || strcmp(slash, "/9") != 0) {
         errno = EINVAL;
@@ -64,18 +38,10 @@ int bpf2socks_token_prefix_parse4(
         return -1;
     }
     memcpy(out, parsed, sizeof(parsed));
-    *prefix_bits = BPF2SOCKS_TOKEN_IPV4_PREFIX_BITS;
     return 0;
 }
 
-int bpf2socks_token_prefix_parse6(
-    const char *text,
-    uint8_t out[16],
-    uint32_t *prefix_bits) {
-    if (text == NULL || out == NULL || prefix_bits == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
+int bpf2socks_token_prefix_parse6(const char *text, uint8_t out[16]) {
     char buffer[INET6_ADDRSTRLEN + 5U];
     int written = snprintf(buffer, sizeof(buffer), "%s", text);
     if (written < 0 || (size_t)written >= sizeof(buffer)) {
@@ -97,23 +63,8 @@ int bpf2socks_token_prefix_parse6(
         errno = EINVAL;
         return -1;
     }
-    memset(out + 8U, 0, 8U);
-    *prefix_bits = (uint32_t)parsed_bits;
+    memset(out + BPF2SOCKS_TOKEN_IPV6_PREFIX_BYTES, 0, 16U - BPF2SOCKS_TOKEN_IPV6_PREFIX_BYTES);
     return 0;
-}
-
-bool bpf2socks_token_prefix_match6(
-    const uint8_t addr[16],
-    const uint8_t prefix[16],
-    uint32_t prefix_bits) {
-    if (addr == NULL || prefix == NULL || prefix_bits > 128U) return false;
-    if (prefix_bits == 0U) return true;
-    uint32_t full_bytes = prefix_bits / 8U;
-    uint32_t remaining_bits = prefix_bits % 8U;
-    if (full_bytes > 0U && memcmp(addr, prefix, full_bytes) != 0) return false;
-    if (remaining_bits == 0U) return true;
-    uint8_t mask = (uint8_t)(0xffU << (8U - remaining_bits));
-    return (addr[full_bytes] & mask) == (prefix[full_bytes] & mask);
 }
 
 uint32_t bpf2socks_token_prefix_word6(const uint8_t prefix[16], size_t offset) {

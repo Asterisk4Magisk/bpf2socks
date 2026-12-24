@@ -4,7 +4,7 @@
 #include "bridge/stats.h"
 #include "bpf2socks.h"
 #include "bridge/internal.h"
-#include "bridge/udp_budget.h"
+#include "bridge/udp/budget.h"
 #include "core/stop_event.h"
 
 #include <errno.h>

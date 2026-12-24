@@ -1,9 +1,9 @@
 .DEFAULT_GOAL := linux
 
 override BUILD_DIR := build
-# Userspace sources live in the root and one level of module directories.
-# kern/*.bpf.c is kernel code: it is compiled for the BPF target and embedded below.
-SOURCES := $(sort $(filter-out %.bpf.c,$(wildcard *.c */*.c)))
+# Only descend into userspace modules. kern/*.bpf.c is compiled and embedded separately.
+module_sources = $(wildcard $(1)/*.c) $(foreach dir,$(wildcard $(1)/*/),$(call module_sources,$(patsubst %/,%,$(dir))))
+SOURCES := $(sort $(wildcard *.c) $(foreach module,bpf bridge core fastpath,$(call module_sources,$(module))))
 
 BPF_SOURCE := kern/tc_redirect.bpf.c
 BPF_DIR := $(BUILD_DIR)/bpf
